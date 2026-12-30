@@ -49,6 +49,8 @@ class Agent(private val svc: AgentService) {
     private var prefetch: Deferred<Observation>? = null
     private var lastUserTouch = 0L
     private var planner: Planner? = null
+    private var plannerConfigKey: String = ""
+    private var nextTurnObs: Observation? = null
     var liveClient: LiveSession? = null
         private set
 
@@ -484,8 +486,44 @@ class Agent(private val svc: AgentService) {
     }
 
     fun warm() {
-        planner = makePlanner()
-        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode)) }
+        val p = cachedOrNewPlanner()
+        scope.launch(Dispatchers.IO) {
+            if (prefs.provider == "gemini_live") {
+                Http.warmHost("https://generativelanguage.googleapis.com/")
+            } else if (prefs.provider == "openai_realtime") {
+                Http.warmHost("https://api.openai.com/")
+            } else {
+                p?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode))
+            }
+        }
+    }
+
+    private fun currentPlannerConfigKey(): String = listOf(
+        prefs.provider,
+        prefs.backupProvider,
+        prefs.geminiFlashModel,
+        prefs.geminiBackupModel,
+        prefs.geminiKey.orEmpty().hashCode(),
+        prefs.openrouterModel,
+        prefs.openrouterBackupModel,
+        prefs.openrouterKey.orEmpty().hashCode(),
+        prefs.deepseekModel,
+        prefs.deepseekKey.orEmpty().hashCode(),
+        prefs.chatGptModel,
+        prefs.chatGptEffectiveEffort(prefs.chatGptModel),
+        prefs.claudeModel,
+        prefs.claudeEffort,
+        prefs.bridgeUrl,
+    ).joinToString("|")
+
+    private fun cachedOrNewPlanner(): Planner? {
+        val key = currentPlannerConfigKey()
+        val existing = planner
+        if (existing != null && plannerConfigKey == key) return existing
+        return makePlanner()?.also {
+            planner = it
+            plannerConfigKey = key
+        }
     }
 
     private fun restState(): AgentState = when {
@@ -647,12 +685,18 @@ class Agent(private val svc: AgentService) {
     private fun makePlanner(): Planner? {
         val primary = makeSinglePlanner(prefs.provider) ?: return null
         val backups = ArrayList<Planner>()
-        // 1. OpenRouter model-level backup (instant failover to second OpenRouter model on the same key)
+        // 1. Provider-native model backup (instant failover on the same API key)
         if (prefs.provider == "openrouter") {
             val backupModel = prefs.openrouterBackupModel.trim()
             val key = prefs.openrouterKey
             if (!key.isNullOrBlank() && backupModel.isNotEmpty() && backupModel != prefs.openrouterModel) {
                 backups += OpenRouterPlanner(key, backupModel)
+            }
+        } else if (prefs.provider == "gemini_flash" || prefs.provider == "gemini_live") {
+            val backupModel = prefs.geminiBackupModel.trim()
+            val key = prefs.geminiKey
+            if (!key.isNullOrBlank() && backupModel.isNotEmpty() && backupModel != prefs.geminiFlashModel) {
+                backups += GeminiFlashPlanner(key, backupModel)
             }
         }
         // 2. Cross-provider automatic failover (when configured)
@@ -785,7 +829,7 @@ class Agent(private val svc: AgentService) {
     // ---- Streaming Multi-Action Task Loop ----
 
     private fun startTask(text: String, openFirst: String? = null) {
-        val p = makePlanner() ?: run {
+        val p = cachedOrNewPlanner() ?: run {
             val hint = when (prefs.provider) {
                 "chatgpt" -> uiRes.getString(R.string.err_signin_chatgpt)
                 "gemini_flash", "gemini_live" -> uiRes.getString(R.string.err_add_gemini_key)
@@ -797,6 +841,7 @@ class Agent(private val svc: AgentService) {
             return
         }
         taskJob?.cancel()
+        nextTurnObs = null
         planner = p
         val task = Task(UUID.randomUUID().toString(), text)
         current = task
@@ -850,7 +895,8 @@ class Agent(private val svc: AgentService) {
                         noProgressTurns = 0
                     }
                     if (SystemClock.uptimeMillis() - started > MAX_TASK_MS) break
-                    svc.awaitIdle(quietMs = 200, maxMs = 1300)
+                    // runTurn() already settled and cached nextTurnObs when it acted; only wait when no settled snapshot exists.
+                    if (nextTurnObs == null) svc.awaitIdle(quietMs = 155, maxMs = 950)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -920,9 +966,9 @@ class Agent(private val svc: AgentService) {
         while (SystemClock.uptimeMillis() - lastUserTouch < 1100) delay(120)
     }
 
-    /** Captures element table + crisp 960px Q78 screenshot (with Set-of-Marks when labels are sparse or stuck). */
-    private suspend fun look(task: Task?, n: Int): Observation {
-        val obs = svc.screen.tree()
+    /** Captures element table + adaptive screenshot (768px Q72 on dense text UI, 960px Q78 + SoM when sparse/visual/stuck). */
+    private suspend fun look(task: Task?, n: Int, preloaded: Observation? = null): Observation {
+        val obs = preloaded ?: svc.screen.tree()
         val wantImage = when (prefs.screenshots) {
             "always" -> true
             "never" -> false
@@ -931,8 +977,15 @@ class Agent(private val svc: AgentService) {
                 Prompt.drawing(task.text) || (n == 1 && Prompt.visual(task.text))
         }
         if (wantImage) {
+            val highDetail = prefs.screenshots == "always" ||
+                obs.labelled < 12 ||
+                (task?.stuck ?: 0) > 0 ||
+                Prompt.isVisualApp(obs.pkg, obs.app) ||
+                (task != null && Prompt.drawing(task.text))
             val useSom = prefs.setOfMarks && (obs.labelled < 8 || (task?.stuck ?: 0) > 0)
-            obs.image = svc.screen.captureClean(maxDim = 960, quality = 78, somFor = if (useSom) obs else null)
+            val maxDim = if (highDetail) 960 else 768
+            val quality = if (highDetail) 78 else 72
+            obs.image = svc.screen.captureClean(maxDim = maxDim, quality = quality, somFor = if (useSom) obs else null)
             obs.somAnnotated = useSom && obs.image != null
         }
         return obs
@@ -949,7 +1002,15 @@ class Agent(private val svc: AgentService) {
         if (obs != null && obs.image != null && prefs.screenshots == "auto" && obs.labelled >= 6 &&
             !Prompt.isVisualApp(obs.pkg, obs.app) &&
             !Prompt.drawing(task.text) && !Prompt.visual(task.text)) { obs.image = null; obs.somAnnotated = false }
-        if (obs == null) obs = look(task, n)
+        if (obs == null) {
+            val carried = nextTurnObs?.takeIf {
+                it.windowSerial == svc.windowSerial &&
+                    it.contentSerial == svc.contentSerial &&
+                    t0 - it.takenAt < 2000L
+            }
+            nextTurnObs = null
+            obs = look(task, n, preloaded = carried)
+        }
         task.lookNext = false
         if (obs.app.isNotBlank()) task.lastApp = obs.app
         val appNote = svc.memory.noteFor(obs.pkg, obs.app)
@@ -1052,11 +1113,12 @@ class Agent(private val svc: AgentService) {
 
         if (end == End.CONTINUE && informed && acted == 0) end = End.DONE
         if (end == End.CONTINUE && acted > 0) {
-            svc.awaitIdle(quietMs = 190, maxMs = 1100)
+            svc.awaitIdle(quietMs = 155, maxMs = 950)
             val after = svc.screen.tree()
             val diff = Observation.diff(obs, after)
             task.log += "screen -> $diff"
             task.stuck = if (!drewInTurn && svc.windowSerial == serial && after.fingerprint == obs.fingerprint) task.stuck + 1 else 0
+            nextTurnObs = after
         }
         log("turn $n: look ${tLook - t0} ms, first text ${if (tFirstText > 0) tFirstText - tLook else -1} ms, " +
             "first act ${if (tFirstAct > 0) tFirstAct - t0 else -1} ms, total ${SystemClock.uptimeMillis() - t0} ms")

@@ -66,13 +66,22 @@ class Observation(
 
     val labelled get() = elements.count { it.label.isNotEmpty() }
 
-    /** Fingerprint changes when package, labels, flags, or editor text or bounds change (catches keypad progress!). */
+    /** Fast allocation-light fingerprint catching package, labels, values, bounds, viewId, or flag changes. */
     val fingerprint: Int by lazy {
-        val sb = StringBuilder(pkg).append('|').append(keyboard).append('|')
+        var h = 17
+        h = 31 * h + pkg.hashCode()
+        h = 31 * h + if (keyboard) 1 else 0
         for (e in elements) {
-            sb.append(e.label).append(':').append(e.value).append(e.bounds).append(e.viewId).append(':').append(e.flags).append(';')
+            h = 31 * h + e.label.hashCode()
+            h = 31 * h + e.value.hashCode()
+            h = 31 * h + e.bounds.left
+            h = 31 * h + e.bounds.top
+            h = 31 * h + e.bounds.right
+            h = 31 * h + e.bounds.bottom
+            h = 31 * h + e.viewId.hashCode()
+            for (f in e.flags) h = 31 * h + f.hashCode()
         }
-        sb.toString().hashCode()
+        h
     }
 
     val signature get() = fingerprint
@@ -140,20 +149,39 @@ class Observation(
         /** Compact structured diff telling the model exactly what changed after an action. */
         fun diff(before: Observation, after: Observation): String {
             if (before.pkg != after.pkg) return "app -> ${after.app} (${after.elements.size} items)"
-            val notes = ArrayList<String>()
+            if (before.keyboard == after.keyboard && before.fingerprint == after.fingerprint) return "no UI tree change"
+            val notes = ArrayList<String>(4)
             if (before.keyboard != after.keyboard) notes += if (after.keyboard) "keyboard opened" else "keyboard closed"
-            val oldLabels = before.elements.mapTo(HashSet()) { "${it.role}:${it.label}:${it.value}:${it.flags}" }
-            val added = after.elements.filter { "${it.role}:${it.label}:${it.value}:${it.flags}" !in oldLabels }
-            val selected = added.firstOrNull { "selected" in it.flags && it.label.isNotEmpty() }
+            val oldKeys = HashSet<Int>(before.elements.size * 2)
+            for (it in before.elements) {
+                var h = it.role.hashCode()
+                h = 31 * h + it.label.hashCode()
+                h = 31 * h + it.value.hashCode()
+                for (f in it.flags) h = 31 * h + f.hashCode()
+                oldKeys.add(h)
+            }
+            var selected: Element? = null
+            var field: Element? = null
+            val newTexts = ArrayList<String>(3)
+            for (it in after.elements) {
+                var h = it.role.hashCode()
+                h = 31 * h + it.label.hashCode()
+                h = 31 * h + it.value.hashCode()
+                for (f in it.flags) h = 31 * h + f.hashCode()
+                if (h in oldKeys) continue
+                if (selected == null && "selected" in it.flags && it.label.isNotEmpty()) {
+                    selected = it
+                } else if (field == null && it.editable && ("focused" in it.flags || it.value.isNotEmpty())) {
+                    field = it
+                } else if (newTexts.size < 3 && it.label.isNotEmpty()) {
+                    val snippet = it.label.take(28)
+                    if (snippet !in newTexts) newTexts += snippet
+                }
+            }
             if (selected != null) notes += "selected \"${selected.label.take(30)}\""
-            val field = added.firstOrNull { it.editable && ("focused" in it.flags || it.value.isNotEmpty()) }
             if (field != null) notes += "field \"${field.label.ifEmpty { "input" }.take(24)}\"=${quote(field.value.take(30))}"
-            val newTexts = added.filter { it.label.isNotEmpty() && it != selected && it != field }
-                .map { it.label.take(28) }.distinct().take(3)
             if (newTexts.isNotEmpty()) notes += "new: ${newTexts.joinToString(", ")}"
-            return if (notes.isEmpty()) {
-                if (before.fingerprint == after.fingerprint) "no UI tree change" else "screen updated"
-            } else notes.joinToString("; ")
+            return if (notes.isEmpty()) "screen updated" else notes.joinToString("; ")
         }
     }
 }
@@ -166,14 +194,19 @@ class Screen(private val svc: AgentService) {
         "com.google.android.packageinstaller",
     )
     private val revisionCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    private val appLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile private var cachedTree: Observation? = null
     @Volatile private var cachedImageRevision = -1
     @Volatile private var cachedImageSom = false
+    @Volatile private var cachedImageMaxDim = -1
+    @Volatile private var cachedImageQuality = -1
     @Volatile private var cachedImageBase64: String? = null
 
     fun invalidateCache() {
         cachedTree = null
         cachedImageRevision = -1
+        cachedImageMaxDim = -1
+        cachedImageQuality = -1
         cachedImageBase64 = null
     }
 
@@ -215,37 +248,46 @@ class Screen(private val svc: AgentService) {
         var sensitive = false
 
         val windows = runCatching { svc.windows }.getOrDefault(emptyList())
-        val winBoxes = windows.mapNotNull { win ->
-            val r = Rect().also(win::getBoundsInScreen)
-            if (r.isEmpty) return@mapNotNull null
+        val scratchBounds = Rect()
+        val winRoots = ArrayList<Pair<AccessibilityWindowInfo, AccessibilityNodeInfo?>>(windows.size)
+        val winBoxes = ArrayList<WindowBox>(windows.size)
+        var activeWinId = -1
+        var activePkg: String? = null
+        for (win in windows) {
+            val root = win.root
+            winRoots += win to root
+            if (win.isActive && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                activeWinId = win.id
+                activePkg = root?.packageName?.toString()
+            }
+            win.getBoundsInScreen(scratchBounds)
+            if (scratchBounds.isEmpty) continue
             val kind = when (win.type) {
                 AccessibilityWindowInfo.TYPE_APPLICATION -> WindowBox.Kind.APP
                 AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowBox.Kind.DIVIDER
                 else -> WindowBox.Kind.OTHER
             }
-            val rPkg = win.root?.packageName?.toString().orEmpty()
-            if (kind == WindowBox.Kind.APP && rPkg == svc.packageName) return@mapNotNull null
-            WindowBox(kind, rPkg, if (rPkg.isNotEmpty()) appLabel(rPkg) else "", r.left, r.top, r.right, r.bottom)
+            val rPkg = root?.packageName?.toString().orEmpty()
+            if (kind == WindowBox.Kind.APP && rPkg == svc.packageName) continue
+            winBoxes += WindowBox(kind, rPkg, if (rPkg.isNotEmpty()) appLabel(rPkg) else "", scratchBounds.left, scratchBounds.top, scratchBounds.right, scratchBounds.bottom)
         }
         val splitPanes = SplitState.panes(winBoxes, w, h)
-        val splitPkgs = splitPanes.mapTo(HashSet()) { it.pkg }
+        val splitPkgs = if (splitPanes.isEmpty()) emptySet() else splitPanes.mapTo(HashSet(splitPanes.size * 2)) { it.pkg }
 
-        val roots = ArrayList<AccessibilityNodeInfo>()
-        val activeWin = windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-        val activePkg = activeWin?.root?.packageName?.toString()
-        if (activeWin != null) winId = activeWin.id
+        val roots = ArrayList<AccessibilityNodeInfo>(winRoots.size)
+        if (activeWinId >= 0) winId = activeWinId
 
-        for (win in windows.sortedByDescending { it.layer }) {
+        for ((win, root) in winRoots.sortedByDescending { it.first.layer }) {
             when (win.type) {
                 AccessibilityWindowInfo.TYPE_INPUT_METHOD -> { keyboard = true; continue }
                 AccessibilityWindowInfo.TYPE_APPLICATION -> {}
                 AccessibilityWindowInfo.TYPE_SYSTEM -> {
-                    val r = Rect().also(win::getBoundsInScreen)
-                    if (r.height() < h / 5) continue
+                    win.getBoundsInScreen(scratchBounds)
+                    if (scratchBounds.height() < h / 5) continue
                 }
                 else -> continue
             }
-            val root = win.root ?: continue
+            if (root == null) continue
             val rPkg = root.packageName?.toString().orEmpty()
             if (rPkg == svc.packageName) continue
             if (SystemUiPolicy.isSensitiveSystemWindow(win.type, rPkg, root)) sensitive = true
@@ -286,11 +328,12 @@ class Screen(private val svc: AgentService) {
         fun walk(node: AccessibilityNodeInfo, insideAction: Boolean, depth: Int) {
             if (++visited > 2500 || out.size >= MAX_ELEMENTS || depth > 60) return
             if (!node.isVisibleToUser) return
-            val r = Rect().also(node::getBoundsInScreen)
-            if (!r.intersect(screen) || r.width() < 2 || r.height() < 2) return
+            node.getBoundsInScreen(scratchBounds)
+            if (!scratchBounds.intersect(screen) || scratchBounds.width() < 2 || scratchBounds.height() < 2) return
             val own = ownLabel(node)
             val actionable = node.isClickable || node.isLongClickable || node.isEditable || node.isCheckable || node.isScrollable
             if (actionable) {
+                val r = Rect(scratchBounds)
                 val label = when {
                     node.isEditable -> clean(node.hintText ?: node.contentDescription ?: idName(node))
                     own.isNotEmpty() -> own
@@ -299,10 +342,12 @@ class Screen(private val svc: AgentService) {
                 val value = if (node.isEditable && !node.isPassword && !node.isShowingHintText && node.text != null && node.text?.toString() != node.hintText?.toString())
                     clean(node.text) else if (node.isPassword && !node.text.isNullOrEmpty()) "•••" else ""
                 add(node, r, role(node), label, value, flags(node))
-                for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, !node.isScrollable, depth + 1) }
+                val count = node.childCount
+                for (i in 0 until count) node.getChild(i)?.let { walk(it, !node.isScrollable, depth + 1) }
             } else {
-                if (own.isNotEmpty() && !insideAction) add(node, r, "text", own, "", flags(node))
-                for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, insideAction, depth + 1) }
+                if (own.isNotEmpty() && !insideAction) add(node, Rect(scratchBounds), "text", own, "", flags(node))
+                val count = node.childCount
+                for (i in 0 until count) node.getChild(i)?.let { walk(it, insideAction, depth + 1) }
             }
         }
         for (root in roots) walk(root, false, 0)
@@ -367,7 +412,9 @@ class Screen(private val svc: AgentService) {
     suspend fun captureClean(maxDim: Int = 960, quality: Int = 78, somFor: Observation? = null): String? {
         val rev = somFor?.screenRevision ?: -1
         val wantSom = somFor != null && somFor.elements.isNotEmpty()
-        if (rev > 0 && rev == cachedImageRevision && wantSom == cachedImageSom && cachedImageBase64 != null &&
+        if (rev > 0 && rev == cachedImageRevision && wantSom == cachedImageSom &&
+            maxDim == cachedImageMaxDim && quality == cachedImageQuality &&
+            cachedImageBase64 != null &&
             somFor != null && somFor.windowSerial == svc.windowSerial && somFor.contentSerial == svc.contentSerial
         ) {
             return cachedImageBase64
@@ -378,6 +425,8 @@ class Screen(private val svc: AgentService) {
         if (rev > 0) {
             cachedImageRevision = rev
             cachedImageSom = wantSom
+            cachedImageMaxDim = maxDim
+            cachedImageQuality = quality
             cachedImageBase64 = encoded
         }
         return encoded
@@ -435,14 +484,18 @@ class Screen(private val svc: AgentService) {
         val ratio = minOf(1f, maxDim.toFloat() / maxOf(bitmap.width, bitmap.height))
         val tw = (bitmap.width * ratio).roundToInt().coerceAtLeast(1)
         val th = (bitmap.height * ratio).roundToInt().coerceAtLeast(1)
-        val scaled = Bitmap.createScaledBitmap(bitmap, tw, th, true)
-        val outBmp = if (somFor != null && somFor.elements.isNotEmpty()) {
-            val mut = scaled.copy(Bitmap.Config.ARGB_8888, true)
-            drawSetOfMarks(mut, somFor)
-            if (scaled !== bitmap) scaled.recycle()
+        val scaled = if (tw == bitmap.width && th == bitmap.height) bitmap else Bitmap.createScaledBitmap(bitmap, tw, th, true)
+        val wantSom = somFor != null && somFor.elements.isNotEmpty()
+        val outBmp = if (wantSom) {
+            val mut = if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also {
+                if (scaled !== bitmap) scaled.recycle()
+            }
+            drawSetOfMarks(mut, somFor!!)
             mut
         } else scaled
-        val bytes = ByteArrayOutputStream().also { outBmp.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
+        val out = ByteArrayOutputStream(maxOf(24_576, (tw * th) / 6))
+        outBmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        val bytes = out.toByteArray()
         if (outBmp !== bitmap) outBmp.recycle()
         bitmap.recycle()
         return Base64.encodeToString(bytes, Base64.NO_WRAP)
@@ -456,6 +509,9 @@ class Screen(private val svc: AgentService) {
         val box = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.6f; color = 0xCCFF3B30.toInt() }
         val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xE6111827.toInt() }
         val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 13f; isFakeBoldText = true }
+        val pill = RectF()
+        val maxW = bmp.width.toFloat()
+        val maxH = bmp.height - 16f
         var drawn = 0
         for (e in obs.elements) {
             if (e.role == "text" || e.role == "list") continue
@@ -464,20 +520,28 @@ class Screen(private val svc: AgentService) {
             canvas.drawRect(l, t, r, b, box)
             val tag = "#${e.id}"
             val tw = txt.measureText(tag)
-            val tx = l.coerceIn(0f, bmp.width - tw - 6f)
-            val ty = t.coerceIn(0f, bmp.height - 16f)
-            canvas.drawRoundRect(RectF(tx, ty, tx + tw + 6f, ty + 16f), 4f, 4f, bg)
+            val tx = l.coerceIn(0f, (maxW - tw - 6f).coerceAtLeast(0f))
+            val ty = t.coerceIn(0f, maxH.coerceAtLeast(0f))
+            pill.set(tx, ty, tx + tw + 6f, ty + 16f)
+            canvas.drawRoundRect(pill, 4f, 4f, bg)
             canvas.drawText(tag, tx + 3f, ty + 12f, txt)
         }
     }
 
-    private fun appLabel(pkg: String): String = runCatching {
-        val pm = svc.packageManager
-        pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-    }.getOrDefault(pkg)
+    private fun appLabel(pkg: String): String {
+        if (pkg.isEmpty()) return ""
+        appLabelCache[pkg]?.let { return it }
+        val resolved = runCatching {
+            val pm = svc.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+        }.getOrDefault(pkg)
+        if (appLabelCache.size > 256) appLabelCache.clear()
+        appLabelCache[pkg] = resolved
+        return resolved
+    }
 
     private fun clean(text: CharSequence?): String =
-        (text?.toString() ?: "").replace(Regex("\\s+"), " ").trim().take(80)
+        if (text.isNullOrEmpty()) "" else MULTI_SPACE.replace(text, " ").trim().take(80)
 
     fun stillMatches(element: Element): Boolean {
         val node = element.node
@@ -534,6 +598,7 @@ class Screen(private val svc: AgentService) {
     companion object {
         const val MAX_ELEMENTS = 180
         const val PROMPT_ELEMENT_BUDGET = 120
+        private val MULTI_SPACE = Regex("\\s+")
     }
 }
 

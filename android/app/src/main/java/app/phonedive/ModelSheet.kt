@@ -130,6 +130,7 @@ class ModelSheet(
     private val onChanged: () -> Unit,
     private val onAllOpenRouterModels: () -> Unit,
     private val onMoreSettings: () -> Unit,
+    private val onAllGeminiModels: (GeminiModelKind) -> Unit = {},
 ) {
     private val d = activity.resources.displayMetrics.density
     private fun dp(v: Float) = (v * d).toInt()
@@ -267,6 +268,16 @@ class ModelSheet(
         }
         for (m in Assistants.models(prefs, shown)) {
             body.addView(modelRow(m.name, m.note, current == m.id) { choose(m.id) })
+        }
+        if (shown == "gemini_flash" || shown == "gemini_live") {
+            val kind = if (shown == "gemini_live") GeminiModelKind.LIVE else GeminiModelKind.PLANNER
+            body.addView(link(str(R.string.sheet_all_models)) {
+                Assistants.activate(prefs, shown)
+                AgentService.instance?.applySettings()
+                onChanged()
+                dialog.dismiss()
+                onAllGeminiModels(kind)
+            })
         }
     }
 

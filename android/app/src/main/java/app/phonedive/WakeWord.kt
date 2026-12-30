@@ -40,6 +40,11 @@ class WakeWord(private val context: Context, private val onWake: () -> Unit) {
     private var embInputName = ""
     private var kwInputName = ""
     private var kwFrames = 16
+    private val melFlatOut = FloatArray(512)
+    private val embFlatIn = FloatArray(76 * 32)
+    private val embFlatOut = FloatArray(128)
+    private var kwFlatIn = FloatArray(16 * 96)
+    private val kwFlatOut = FloatArray(4)
 
     @Volatile private var running = false
     @Volatile private var released = false
@@ -70,7 +75,10 @@ class WakeWord(private val context: Context, private val onWake: () -> Unit) {
             embInputName = embSession!!.inputNames.first()
             kwInputName = kwSession!!.inputNames.first()
             val shape = (kwSession!!.inputInfo[kwInputName]?.info as? TensorInfo)?.shape
-            if (shape != null && shape.size >= 2 && shape[1] > 0) kwFrames = shape[1].toInt()
+            if (shape != null && shape.size >= 2 && shape[1] > 0) {
+                kwFrames = shape[1].toInt()
+                if (kwFlatIn.size != kwFrames * 96) kwFlatIn = FloatArray(kwFrames * 96)
+            }
             L.i(TAG, "Hey Jarvis ONNX loaded in ${SystemClock.uptimeMillis() - t0} ms (kwFrames=$kwFrames)")
             true
         }.getOrElse {
@@ -268,14 +276,14 @@ class WakeWord(private val context: Context, private val onWake: () -> Unit) {
         return runCatching {
             OnnxTensor.createTensor(e, FloatBuffer.wrap(window1760), longArrayOf(1L, window1760.size.toLong())).use { input ->
                 s.run(mapOf(melInputName to input)).use { res ->
-                    val flat = flattenFloats(res[0].value)
-                    val frames = flat.size / 32
+                    val count = readFloats(res[0], melFlatOut)
+                    val frames = count / 32
                     if (frames <= 0) return null
                     val keep = minOf(8, frames)
                     val start = frames - keep
                     List(keep) { f ->
                         val base = (start + f) * 32
-                        FloatArray(32) { b -> flat[base + b] / 10f + 2f }
+                        FloatArray(32) { b -> melFlatOut[base + b] / 10f + 2f }
                     }
                 }
             }
@@ -285,17 +293,16 @@ class WakeWord(private val context: Context, private val onWake: () -> Unit) {
     private fun runEmbedding(mel76: ArrayDeque<FloatArray>): FloatArray? {
         val e = env ?: return null
         val s = embSession ?: return null
-        val flat = FloatArray(76 * 32)
         var p = 0
         for (row in mel76) {
-            System.arraycopy(row, 0, flat, p, 32)
+            System.arraycopy(row, 0, embFlatIn, p, 32)
             p += 32
         }
         return runCatching {
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(flat), longArrayOf(1L, 76L, 32L, 1L)).use { input ->
+            OnnxTensor.createTensor(e, FloatBuffer.wrap(embFlatIn), longArrayOf(1L, 76L, 32L, 1L)).use { input ->
                 s.run(mapOf(embInputName to input)).use { res ->
-                    val out = flattenFloats(res[0].value)
-                    if (out.size >= 96) out.copyOfRange(out.size - 96, out.size) else null
+                    val count = readFloats(res[0], embFlatOut)
+                    if (count >= 96) embFlatOut.copyOfRange(count - 96, count) else null
                 }
             }
         }.getOrNull()
@@ -304,31 +311,45 @@ class WakeWord(private val context: Context, private val onWake: () -> Unit) {
     private fun runClassifier(feats: ArrayDeque<FloatArray>): Float? {
         val e = env ?: return null
         val s = kwSession ?: return null
-        val flat = FloatArray(kwFrames * 96)
         var p = 0
         for (f in feats) {
-            System.arraycopy(f, 0, flat, p, 96)
+            System.arraycopy(f, 0, kwFlatIn, p, 96)
             p += 96
         }
         return runCatching {
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(flat), longArrayOf(1L, kwFrames.toLong(), 96L)).use { input ->
+            OnnxTensor.createTensor(e, FloatBuffer.wrap(kwFlatIn), longArrayOf(1L, kwFrames.toLong(), 96L)).use { input ->
                 s.run(mapOf(kwInputName to input)).use { res ->
-                    flattenFloats(res[0].value).firstOrNull()
+                    val count = readFloats(res[0], kwFlatOut)
+                    if (count > 0) kwFlatOut[0] else null
                 }
             }
         }.getOrNull()
     }
 
-    private fun flattenFloats(value: Any?): FloatArray {
-        val out = ArrayList<Float>(256)
+    /** Zero-boxing copy from an ONNX result tensor directly into a reusable primitive FloatArray. */
+    private fun readFloats(value: Any?, dst: FloatArray): Int {
+        val tensor = value as? OnnxTensor
+        if (tensor != null) {
+            val fb = tensor.floatBuffer
+            val n = minOf(fb.remaining(), dst.size)
+            fb.get(dst, 0, n)
+            return n
+        }
+        var idx = 0
+        val raw = (value as? ai.onnxruntime.OnnxValue)?.value ?: value
         fun walk(v: Any?) {
+            if (idx >= dst.size) return
             when (v) {
-                is FloatArray -> for (x in v) out += x
+                is FloatArray -> {
+                    val n = minOf(v.size, dst.size - idx)
+                    System.arraycopy(v, 0, dst, idx, n)
+                    idx += n
+                }
                 is Array<*> -> for (x in v) walk(x)
             }
         }
-        walk(value)
-        return out.toFloatArray()
+        walk(raw)
+        return idx
     }
 
     companion object {

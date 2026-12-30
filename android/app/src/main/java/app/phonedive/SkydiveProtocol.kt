@@ -660,7 +660,7 @@ object SkydiveQuiet {
         if (count == 0) return false
         var sum = 0.0
         for (i in 0 until count) {
-            val s = ((pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xFF)).toDouble()
+            val s = ((pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xFF)).toShort().toDouble()
             sum += s * s
         }
         return sum / count > LOUD_RMS * LOUD_RMS

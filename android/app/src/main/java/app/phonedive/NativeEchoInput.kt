@@ -8,6 +8,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.speech.RecognizerIntent
 import android.system.ErrnoException
 import android.system.Os
@@ -23,6 +24,7 @@ import java.io.Closeable
 internal class NativeEchoInput private constructor(
     private val recorder: AudioRecord,
     private val effect: AcousticEchoCanceler,
+    private val extraEffects: MicEffects,
     private val onFailure: (String) -> Unit,
     private val onRead: () -> Unit,
 ) : Closeable {
@@ -50,15 +52,18 @@ internal class NativeEchoInput private constructor(
                 .setBufferSizeInBytes(maxOf(minimum, 6400))
                 .build()
             var aec: AcousticEchoCanceler? = null
+            var extra: MicEffects? = null
             try {
                 aec = checkNotNull(AcousticEchoCanceler.create(mic.audioSessionId)) { "echo filter unavailable" }
                 if (!aec.enabled) aec.enabled = true
                 check(aec.enabled) { "echo filter disabled" }
+                extra = MicEffects.attach(mic.audioSessionId, enableAec = false, enableNs = true, enableAgc = true)
                 mic.startRecording()
                 check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "microphone unavailable" }
-                L.i(TAG, "Native AEC enabled (session=${mic.audioSessionId})")
-                return NativeEchoInput(mic, aec, onFailure, onRead).also { it.start() }
+                L.i(TAG, "Native AEC enabled (session=${mic.audioSessionId}, ns=${extra.hasNs}, agc=${extra.hasAgc})")
+                return NativeEchoInput(mic, aec, extra, onFailure, onRead).also { it.start() }
             } catch (e: Exception) {
+                runCatching { extra?.release() }
                 runCatching { aec?.release() }
                 runCatching { mic.release() }
                 throw e
@@ -101,6 +106,7 @@ internal class NativeEchoInput private constructor(
 
     private fun start() {
         val worker = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val buf = ByteArray(1280) // 40ms @ 16kHz 16-bit mono
             var writtenTotal = 0
             while (!closed) {
@@ -142,6 +148,7 @@ internal class NativeEchoInput private constructor(
         closed = true
         detach()
         runCatching { recorder.stop() }
+        runCatching { extraEffects.release() }
         runCatching { effect.release() }
         runCatching { recorder.release() }
     }

@@ -12,7 +12,7 @@ object Assistants {
         Provider("gemini_live", "Gemini Live", "Gemini Live", R.drawable.ic_ai_gemini, live = true),
         Provider("openai_realtime", "OpenAI Realtime", "Realtime", R.drawable.ic_ai_openai, live = true),
         Provider("chatgpt", "ChatGPT", "ChatGPT", R.drawable.ic_ai_openai),
-        Provider("gemini_flash", "Gemini Flash", "Gemini", R.drawable.ic_ai_gemini),
+        Provider("gemini_flash", "Gemini", "Gemini", R.drawable.ic_ai_gemini),
         Provider("deepseek", "DeepSeek", "DeepSeek", R.drawable.ic_ai_deepseek),
         Provider("openrouter", "OpenRouter", "OpenRouter", R.drawable.ic_ai_openrouter),
         Provider("claude", "Claude", "Claude", R.drawable.ic_ai_claude),
@@ -38,6 +38,8 @@ object Assistants {
         return when (prefs.provider) {
             "openrouter" -> prefs.openrouterModels.firstOrNull { it.id == id }?.name?.substringAfter(": ")
             "chatgpt" -> prefs.chatGptModels.firstOrNull { it.id == id }?.name
+            "gemini_flash" -> prefs.geminiPlannerModels.firstOrNull { it.id == id }?.name
+            "gemini_live" -> prefs.geminiLiveModels.firstOrNull { it.id == id }?.name
             else -> null
         }?.takeIf { it.isNotBlank() } ?: displayName(prefs.provider, id)
     }
@@ -58,7 +60,12 @@ object Assistants {
     fun models(prefs: Prefs, provider: String): List<Model> {
         val current = currentModel(prefs, provider)
         val known = when (provider) {
-            "gemini_live" -> listOf("gemini-4-live", "gemini-live-1")
+            "gemini_live" -> return prefs.geminiLiveModels.map { Model(it.id, it.name, it.description) }.let { list ->
+                if (list.any { it.id == current }) list else listOf(Model(current, displayName(provider, current))) + list
+            }
+            "gemini_flash" -> return prefs.geminiPlannerModels.map { Model(it.id, it.name, it.description) }.let { list ->
+                if (list.any { it.id == current }) list else listOf(Model(current, displayName(provider, current))) + list
+            }
             "openai_realtime" -> listOf("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-2")
             "deepseek" -> listOf("deepseek-flash", "deepseek-chat")
             "claude" -> listOf("sonnet", "opus", "haiku")

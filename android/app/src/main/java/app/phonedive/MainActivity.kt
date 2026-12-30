@@ -1399,6 +1399,7 @@ class MainActivity : Activity() {
             onChanged = { refresh() },
             onAllOpenRouterModels = { showOpenRouterModelPicker(isBackup = false) },
             onMoreSettings = { setSettingsVisible(true) },
+            onAllGeminiModels = { kind -> showGeminiModelPicker(kind, isBackup = false) },
         ).show()
     }
 
@@ -1500,7 +1501,7 @@ class MainActivity : Activity() {
             Triple("openrouter", "OpenRouter", getString(if (prefs.openrouterKey != null) R.string.provider_tag_ready else R.string.provider_tag_100_models)),
             Triple("chatgpt", "ChatGPT", getString(if (prefs.chatGptSignedIn) R.string.provider_tag_connected else R.string.provider_tag_your_plan)),
             Triple("deepseek", "DeepSeek Flash", getString(if (prefs.deepseekKey != null) R.string.provider_tag_ready else R.string.provider_tag_api_key)),
-            Triple("gemini_flash", "Gemini 3.8 Flash", getString(R.string.provider_tag_free_api)),
+            Triple("gemini_flash", "Gemini", getString(R.string.provider_tag_free_api)),
             Triple("claude", "Claude", getString(R.string.provider_tag_local_bridge)),
         )
         for ((id, title, tag) in items) {
@@ -1673,10 +1674,10 @@ class MainActivity : Activity() {
             }
             "gemini_live", "gemini_flash" -> {
                 if (prefs.provider == "gemini_live") {
-                    val models = listOf("gemini-live-1", "gemini-4-live")
+                    val liveModels = prefs.geminiLiveModels.map { it.id }
                     val bar = segmentedContainer()
-                    (models + prefs.geminiLiveModel).distinct().forEach { m ->
-                        bar.addView(segmentBtn(m, prefs.geminiLiveModel == m) {
+                    (liveModels + prefs.geminiLiveModel).distinct().take(4).forEach { m ->
+                        bar.addView(segmentBtn(Assistants.displayName("gemini_live", m), prefs.geminiLiveModel == m) {
                             prefs.geminiLiveModel = m
                             AgentService.instance?.applySettings()
                             refresh()
@@ -1697,15 +1698,58 @@ class MainActivity : Activity() {
                         "gemini-live-1" -> R.string.gemini_live_model_1_desc
                         "gemini-4-live" -> R.string.gemini_live_model_4_desc
                         else -> R.string.gemini_live_model_custom_desc
-                    })), lp(bottom = 10))
+                    })), lp(bottom = 8))
+                    providerConfig.addView(pickerField(Assistants.displayName("gemini_live", prefs.geminiLiveModel)) {
+                        showGeminiModelPicker(GeminiModelKind.LIVE, isBackup = false)
+                    }, lp(bottom = 8))
+                } else {
+                    val presetBar = segmentedContainer()
+                    listOf(
+                        GeminiPreset.FASTEST to R.string.openrouter_preset_fastest,
+                        GeminiPreset.AGENTIC to R.string.gemini_preset_agentic,
+                        GeminiPreset.BALANCED to R.string.openrouter_preset_balanced,
+                        GeminiPreset.CAREFUL to R.string.openrouter_preset_careful,
+                    ).forEach { (preset, label) ->
+                        presetBar.addView(segmentBtn(getString(label), prefs.geminiFlashModel == preset.modelId) {
+                            prefs.geminiFlashModel = preset.modelId
+                            if (prefs.geminiBackupModel.isBlank()) prefs.geminiBackupModel = preset.backupModelId
+                            AgentService.instance?.applySettings()
+                            refresh()
+                        })
+                    }
+                    providerConfig.addView(presetBar, lp(bottom = 6))
+                    val avgText = GeminiStats.avgStepSeconds?.let { String.format(Locale.US, " · %.1fs avg", it) }.orEmpty()
+                    providerConfig.addView(rowLabel(getString(R.string.label_main_model) + avgText), lp(top = 4, bottom = 6))
+                    providerConfig.addView(pickerField(Assistants.displayName("gemini_flash", prefs.geminiFlashModel)) {
+                        showGeminiModelPicker(GeminiModelKind.PLANNER, isBackup = false)
+                    }, lp(bottom = 8))
+                    val backupLabel = prefs.geminiBackupModel.takeIf { it.isNotBlank() }
+                        ?.let { Assistants.displayName("gemini_flash", it) } ?: getString(R.string.option_none)
+                    providerConfig.addView(rowLabel(getString(R.string.label_backup_model)), lp(bottom = 6))
+                    providerConfig.addView(pickerField(backupLabel) {
+                        showGeminiModelPicker(GeminiModelKind.PLANNER, isBackup = true)
+                    }, lp(bottom = 8))
                 }
+                val ttsLabel = Assistants.displayName("gemini_flash", prefs.geminiTtsModel)
+                providerConfig.addView(pickerField(getString(R.string.gemini_tts_model_fmt, ttsLabel)) {
+                    showGeminiModelPicker(GeminiModelKind.TTS, isBackup = false)
+                }, lp(bottom = 8))
                 val key = cleanInput(getString(if (prefs.geminiKey != null) R.string.hint_key_saved_update else R.string.hint_gemini_key), "", secret = true)
                 providerConfig.addView(keySaveRow(key, getString(R.string.btn_save)) {
                     key.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
                         prefs.geminiKey = it; key.setText(""); key.hint = getString(R.string.hint_key_saved)
                         Toast.makeText(this, getString(R.string.toast_gemini_key_saved), Toast.LENGTH_SHORT).show()
+                        refreshGeminiModels(silent = true)
                     }
                 })
+                providerConfig.addView(TextView(this).apply {
+                    text = getString(R.string.btn_refresh_list)
+                    textSize = 13f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(accentBlueDeep)
+                    setPadding(0, dp(6f), 0, dp(6f))
+                    setOnClickListener { refreshGeminiModels(silent = false) }
+                }, lp(top = 4, bottom = 6))
                 if (prefs.provider == "gemini_flash") addThinkingPicker()
             }
             "deepseek" -> {
@@ -2070,6 +2114,182 @@ class MainActivity : Activity() {
                 }
             }
         }, lp(bottom = 4))
+    }
+
+    /** Searchable Gemini model picker supporting Planner, Live, TTS, Backup, Refresh, and Custom IDs. */
+    private fun showGeminiModelPicker(kind: GeminiModelKind, isBackup: Boolean) {
+        val allModels = GeminiCatalog.modelsOf(prefs.geminiModels, kind)
+        val selectedId = when {
+            isBackup -> prefs.geminiBackupModel
+            kind == GeminiModelKind.LIVE -> prefs.geminiLiveModel
+            kind == GeminiModelKind.TTS -> prefs.geminiTtsModel
+            kind == GeminiModelKind.STT -> prefs.sttModel
+            else -> prefs.geminiFlashModel
+        }
+        var query = ""
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16f), dp(12f), dp(16f), dp(8f))
+            setBackgroundColor(bgPage)
+        }
+        val searchField = cleanInput(getString(R.string.hint_search_models), "")
+        container.addView(searchField, lp(bottom = 8))
+
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(340f))
+            addView(listContainer)
+        }
+        lateinit var dialog: AlertDialog
+
+        fun applySelection(modelId: String) {
+            when {
+                isBackup -> prefs.geminiBackupModel = modelId
+                kind == GeminiModelKind.LIVE -> prefs.geminiLiveModel = modelId
+                kind == GeminiModelKind.TTS -> prefs.geminiTtsModel = modelId
+                kind == GeminiModelKind.STT -> prefs.sttModel = modelId
+                else -> prefs.geminiFlashModel = modelId
+            }
+            AgentService.instance?.applySettings()
+            dialog.dismiss()
+            refresh()
+        }
+
+        fun renderList() {
+            listContainer.removeAllViews()
+            if (isBackup && query.isBlank()) {
+                listContainer.addView(openRouterRow(
+                    title = getString(R.string.option_none),
+                    subtitle = "",
+                    badge = "",
+                    active = selectedId.isBlank(),
+                ) { applySelection("") }, lp(bottom = 4))
+            }
+            val q = query.trim().lowercase(Locale.US)
+            val filtered = allModels.filter { m ->
+                q.isEmpty() || m.id.lowercase(Locale.US).contains(q) ||
+                    m.name.lowercase(Locale.US).contains(q) ||
+                    m.description.lowercase(Locale.US).contains(q)
+            }.take(80)
+            if (filtered.isEmpty()) {
+                listContainer.addView(mutedText(getString(R.string.empty_model_search)), lp(top = 12, bottom = 12))
+            } else {
+                for (m in filtered) {
+                    val badge = buildString {
+                        val ctx = GeminiCatalog.formatTokenLimit(m.inputTokenLimit)
+                        if (ctx.isNotEmpty()) append(ctx)
+                        if (kind == GeminiModelKind.PLANNER) {
+                            val modeTag = when (GeminiCapabilities.thinkingModeFor(m.id)) {
+                                GeminiThinkingMode.LEVEL -> "L"
+                                GeminiThinkingMode.BUDGET -> "B"
+                                GeminiThinkingMode.NONE -> ""
+                            }
+                            if (modeTag.isNotEmpty()) {
+                                if (isNotEmpty()) append(" · ")
+                                append(modeTag)
+                            }
+                        }
+                    }
+                    val subtitle = if (m.description.isNotBlank()) "${m.id} — ${m.description}" else m.id
+                    listContainer.addView(openRouterRow(m.name, subtitle, badge, m.id == selectedId) {
+                        applySelection(m.id)
+                    }, lp(bottom = 4))
+                }
+            }
+        }
+
+        container.addView(scroll, lp(bottom = 8))
+        val customBtn = TextView(this).apply {
+            text = getString(R.string.option_other_model)
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(accentBlueDeep)
+            gravity = Gravity.CENTER
+            setPadding(dp(8f), dp(10f), dp(8f), dp(6f))
+            setOnClickListener {
+                dialog.dismiss()
+                askCustomGeminiModel(kind, isBackup)
+            }
+        }
+        container.addView(customBtn)
+
+        searchField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                query = s?.toString().orEmpty()
+                renderList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        val titleRes = when {
+            isBackup -> R.string.label_backup_model
+            kind == GeminiModelKind.LIVE -> R.string.dialog_gemini_live_model_title
+            kind == GeminiModelKind.TTS -> R.string.dialog_gemini_tts_model_title
+            else -> R.string.dialog_gemini_model_title
+        }
+        dialog = AlertDialog.Builder(this, dialogTheme)
+            .setTitle(getString(titleRes))
+            .setView(container)
+            .setNeutralButton(getString(R.string.btn_refresh_list)) { _, _ -> refreshGeminiModels(silent = false) }
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .create()
+        renderList()
+        dialog.show()
+    }
+
+    private fun askCustomGeminiModel(kind: GeminiModelKind, isBackup: Boolean) {
+        val current = when {
+            isBackup -> prefs.geminiBackupModel
+            kind == GeminiModelKind.LIVE -> prefs.geminiLiveModel
+            kind == GeminiModelKind.TTS -> prefs.geminiTtsModel
+            kind == GeminiModelKind.STT -> prefs.sttModel
+            else -> prefs.geminiFlashModel
+        }
+        val field = cleanInput(getString(R.string.hint_gemini_custom_model_id), current)
+        AlertDialog.Builder(this, dialogTheme)
+            .setTitle(getString(R.string.dialog_other_model_title))
+            .setView(field)
+            .setPositiveButton(getString(R.string.btn_use)) { _, _ ->
+                val id = field.text.toString().trim().removePrefix("models/")
+                if (id.isNotEmpty() || isBackup) {
+                    when {
+                        isBackup -> prefs.geminiBackupModel = id
+                        kind == GeminiModelKind.LIVE -> prefs.geminiLiveModel = id
+                        kind == GeminiModelKind.TTS -> prefs.geminiTtsModel = id
+                        kind == GeminiModelKind.STT -> prefs.sttModel = id
+                        else -> prefs.geminiFlashModel = id
+                    }
+                    AgentService.instance?.applySettings()
+                    refresh()
+                }
+            }
+            .setNegativeButton(getString(R.string.btn_cancel), null)
+            .show()
+    }
+
+    private fun refreshGeminiModels(silent: Boolean) {
+        val key = prefs.geminiKey?.trim().orEmpty()
+        if (key.isEmpty()) {
+            if (!silent) Toast.makeText(this, getString(R.string.err_add_gemini_key), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!silent) Toast.makeText(this, getString(R.string.btn_refreshing), Toast.LENGTH_SHORT).show()
+        scope.launch {
+            runCatching { GeminiCatalog.fetchModels(key) }
+                .onSuccess { list ->
+                    prefs.geminiModelsJson = GeminiModelInfo.listToJson(list)
+                    if (!silent) {
+                        Toast.makeText(this@MainActivity, getString(R.string.toast_models_count, list.size), Toast.LENGTH_SHORT).show()
+                    }
+                    refresh()
+                }
+                .onFailure { e ->
+                    if (!silent) {
+                        Toast.makeText(this@MainActivity, e.message ?: "Refresh failed", Toast.LENGTH_SHORT).show()
+                    }
+                }
+        }
     }
 
     /** Searchable dark OpenRouter model picker with Vision filter, pricing tags, and Custom ID option. */

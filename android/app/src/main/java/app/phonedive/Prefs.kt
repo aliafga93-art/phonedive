@@ -49,13 +49,25 @@ class Prefs(context: Context) {
         }
         set(v) = put("openai_realtime_model", v)
     var openaiVoice: String get() = str("openai_voice", "alloy"); set(v) = put("openai_voice", v)
-    var geminiFlashModel: String get() = str("gemini_flash_model", "gemini-3.8-flash"); set(v) = put("gemini_flash_model", v)
-    var geminiTtsModel: String get() = str("gemini_tts_model", "gemini-3.8-flash-tts"); set(v) = put("gemini_tts_model", v)
+    var geminiFlashModel: String get() = str("gemini_flash_model", GeminiCatalog.DEFAULT_PLANNER_MODEL); set(v) = put("gemini_flash_model", v)
+    var geminiBackupModel: String get() = str("gemini_backup_model", ""); set(v) = put("gemini_backup_model", v)
+    var geminiTtsModel: String get() = str("gemini_tts_model", GeminiCatalog.DEFAULT_TTS_MODEL); set(v) = put("gemini_tts_model", v)
+    var geminiModelsJson: String get() = str("gemini_models_json", ""); set(v) = put("gemini_models_json", v)
+    val geminiModels: List<GeminiModelInfo>
+        get() = GeminiModelInfo.listFromJson(geminiModelsJson).ifEmpty { GeminiCatalog.curatedAll }
+    val geminiPlannerModels: List<GeminiModelInfo>
+        get() = GeminiCatalog.modelsOf(geminiModels, GeminiModelKind.PLANNER)
+    val geminiLiveModels: List<GeminiModelInfo>
+        get() = GeminiCatalog.modelsOf(geminiModels, GeminiModelKind.LIVE)
+    val geminiTtsModels: List<GeminiModelInfo>
+        get() = GeminiCatalog.modelsOf(geminiModels, GeminiModelKind.TTS)
+    val geminiSttModels: List<GeminiModelInfo>
+        get() = GeminiCatalog.modelsOf(geminiModels, GeminiModelKind.STT)
     var geminiVoice: String get() = str("gemini_voice", "Kore"); set(v) = put("gemini_voice", v)
     /** Gemini Live: true = no speech after a phone action (speak only for a question). */
     var quietAfterActions: Boolean get() = bool("quiet_after_actions", true); set(v) = put("quiet_after_actions", v)
-    /** Microphone for Live mode: "mic" (default — clean full-gain wideband mic, muted while model speaks) | "comm" (VoIP AEC). */
-    var liveMicSource: String get() = str("live_mic_source", "mic"); set(v) = put("live_mic_source", v)
+    /** Microphone for Live mode: "auto" (default — Skydive-grade full-duplex AEC+NS+AGC when available), "comm" (force VoIP AEC), or "mic" (raw full-gain). */
+    var liveMicSource: String get() = str("live_mic_source", "auto"); set(v) = put("live_mic_source", v)
     var chatGptModel: String get() = str("chatgpt_model", ChatGptAuth.DEFAULT_MODEL); set(v) = put("chatgpt_model", v)
     /** The model list from the last sign-in or refresh, as JSON (see ChatGptModelInfo). */
     var chatGptModelsJson: String get() = str("chatgpt_models_json", ""); set(v) = put("chatgpt_models_json", v)
@@ -118,8 +130,8 @@ class Prefs(context: Context) {
     /** Speech-to-text: "gemini" (Arabic + English; falls back to Android with no key or no network) | "android". */
     var sttEngine: String get() = str("stt_engine", "gemini"); set(v) = put("stt_engine", v)
     var sttModel: String get() = str("stt_model", "gemini-transcribe-live-1"); set(v) = put("stt_model", v)
-    /** Silence that ends an utterance, in milliseconds. Used by the Gemini speech-to-text. */
-    var pauseMs: Int get() = int("pause_ms", 800); set(v) = put("pause_ms", v.coerceIn(400, 5000))
+    /** Silence that ends an utterance, in milliseconds. Used by Gemini STT, Gemini Live, and OpenAI Realtime VAD. */
+    var pauseMs: Int get() = int("pause_ms", 550); set(v) = put("pause_ms", v.coerceIn(300, 5000))
 
     // ---- Natural Voice Output (TTS) ----
     // "off" (quiet, text card only) | "gemini_tts" (free Gemini neural Arabic+English) | "system" (Android / Sherpa-ONNX engine)

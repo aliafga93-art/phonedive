@@ -486,7 +486,7 @@ object AdaptiveThinking {
 
 internal object LiveReasoning {
     fun level(model: String, preference: String) =
-        if (model in setOf("gemini-live-1", "gemini-4-live") && preference in setOf("LOW", "MEDIUM")) preference else "MINIMAL"
+        if (GeminiCapabilities.isLiveModelId(model) && preference in setOf("LOW", "MEDIUM")) preference else "MINIMAL"
 
     fun finished(level: String, status: String?, turnComplete: Boolean) =
         if (level == "MINIMAL") turnComplete else status == "IDLE"

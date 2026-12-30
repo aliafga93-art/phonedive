@@ -3,6 +3,7 @@ package app.phonedive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.Proxy
@@ -14,14 +15,30 @@ import java.util.concurrent.TimeUnit
  */
 object Http {
     val cloud: OkHttpClient by lazy {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 12
+        }
         OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // Streaming SSE / WebSockets manage their own deadlines.
             .writeTimeout(15, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
             .retryOnConnectionFailure(true)
             .build()
+    }
+
+    /** Pre-warms DNS + TLS + HTTP/2 socket for an API origin with zero billed tokens. */
+    suspend fun warmHost(url: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder().url(url).head().build()
+            auth.newBuilder()
+                .connectionPool(cloud.connectionPool)
+                .build()
+                .newCall(req).execute().close()
+        }
     }
 
     /** Direct local client for 127.0.0.1 bridge / local servers (no system proxy). */

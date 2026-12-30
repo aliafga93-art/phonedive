@@ -1,9 +1,9 @@
 <resources>
-    <string name="app_name">PhoneDive</string>
-    <string name="service_name">تحكم PhoneDive</string>
+    <string name="app_name">PhoneDive Fast</string>
+    <string name="service_name">تحكم PhoneDive Fast</string>
     <string name="service_description">يسمح لتطبيق PhoneDive بقراءة الشاشة والتقاط نوافذ التطبيقات والنقر والسحب والتمرير والكتابة عندما تطلب ذلك. لا يعمل شيء حتى تقوم بتشغيل PhoneDive.</string>
-    <string name="notif_service_name">ذاكرة PhoneDive</string>
-    <string name="text_action_label">اسأل PhoneDive</string>
+    <string name="notif_service_name">ذاكرة PhoneDive Fast</string>
+    <string name="text_action_label">اسأل PhoneDive Fast</string>
 
     <!-- Status & Header -->
     <string name="status_active">نشط</string>
@@ -150,6 +150,12 @@
     <string name="gemini_live_model_1_desc">حدود الاستخدام تعتمد على مشروع Google AI Studio.</string>
     <string name="gemini_live_model_4_desc">تحقّق من التسعير والحصة المتاحة لمشروعك قبل الاستخدام.</string>
     <string name="gemini_live_model_custom_desc">نموذج Live مخصص</string>
+    <string name="gemini_preset_agentic">وكيل سريع</string>
+    <string name="gemini_tts_model_fmt">نموذج الصوت (TTS): %1$s</string>
+    <string name="dialog_gemini_model_title">نموذج Gemini</string>
+    <string name="dialog_gemini_live_model_title">نموذج Gemini Live</string>
+    <string name="dialog_gemini_tts_model_title">نموذج صوت Gemini TTS</string>
+    <string name="hint_gemini_custom_model_id">مثلاً gemini-4-hydrogen أو gemini-2.5-pro</string>
     <string name="hint_claude_model">النموذج (sonnet)</string>
     <string name="hint_claude_effort">الجهد (low)</string>
     <string name="hint_bridge_url">رابط الجسر</string>

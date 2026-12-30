@@ -142,7 +142,7 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
     private fun speakGemini(text: String): Boolean {
         val key = prefs.geminiKey ?: return false
         val model = prefs.geminiTtsModel
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
         val body = JSONObject()
             .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", text)))))
             .put("generationConfig", JSONObject()
@@ -154,6 +154,7 @@ class TtsEngine(private val context: Context, private val prefs: Prefs) {
 
         val req = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", key)
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 

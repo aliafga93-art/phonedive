@@ -7,6 +7,8 @@ class AssistantsTest {
     @Test fun modelIdsBecomeReadableNames() {
         assertEquals("DeepSeek Flash", Assistants.displayName("deepseek", "deepseek-flash"))
         assertEquals("Gemini 4 Live", Assistants.displayName("gemini_live", "gemini-4-live"))
+        assertEquals("Gemini 4 Hydrogen", Assistants.displayName("gemini_flash", "gemini-4-hydrogen"))
+        assertEquals("Gemini 3.8 Flash", Assistants.displayName("gemini_flash", "gemini-3.8-flash"))
         assertEquals("GPT Realtime 2.1 Mini", Assistants.displayName("openai_realtime", "gpt-realtime-2.1-mini"))
         assertEquals("Claude Sonnet", Assistants.displayName("claude", "sonnet"))
         assertEquals("Gemini 2.5 Flash", Assistants.displayName("openrouter", "google/gemini-2.5-flash"))

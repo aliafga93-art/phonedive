@@ -29,6 +29,8 @@ class MediaProjectionStream(private val context: Context) {
     @Volatile private var imageReader: ImageReader? = null
     @Volatile private var thread: HandlerThread? = null
     @Volatile private var lastFrameAtMs: Long = 0L
+    @Volatile private var lastRequestedAtMs: Long = 0L
+    private var stagingFrame: Bitmap? = null
     private var cachedFrame: Bitmap? = null
     private val stopped = AtomicBoolean(true)
     private val lock = Any()
@@ -44,7 +46,7 @@ class MediaProjectionStream(private val context: Context) {
         val ht = HandlerThread("PhoneDive-Projection").apply { start() }
         val handler = Handler(ht.looper)
         val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
-        reader.setOnImageAvailableListener({ r -> drainLatest(r) }, handler)
+        reader.setOnImageAvailableListener({ r -> drainLatest(r, force = false) }, handler)
 
         val stopNotified = AtomicBoolean(false)
         val callback = object : MediaProjection.Callback() {
@@ -84,47 +86,56 @@ class MediaProjectionStream(private val context: Context) {
         return true
     }
 
-    private fun drainLatest(reader: ImageReader) {
+    private fun drainLatest(reader: ImageReader, force: Boolean) {
         val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
-        val bitmap = try {
+        try {
+            val now = SystemClock.uptimeMillis()
+            // Skip full GPU-to-CPU pixel copies during idle stretches once we have a valid initial frame.
+            val demandActive = force || cachedFrame == null || (now - lastRequestedAtMs <= ACTIVE_DEMAND_WINDOW_MS)
+            if (!demandActive) return
             val plane = image.planes.firstOrNull() ?: return
             val buf = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
-            val paddedW = image.width + rowPadding / pixelStride
-            val full = Bitmap.createBitmap(paddedW, image.height, Bitmap.Config.ARGB_8888)
-            full.copyPixelsFromBuffer(buf)
-            if (paddedW == image.width) {
-                full
-            } else {
-                val cropped = Bitmap.createBitmap(full, 0, 0, image.width, image.height)
-                full.recycle()
-                cropped
+            val imgW = image.width
+            val imgH = image.height
+            val rowPadding = rowStride - pixelStride * imgW
+            val paddedW = imgW + rowPadding / pixelStride
+            synchronized(lock) {
+                if (stopped.get()) return
+                val target = cachedFrame?.takeIf { !it.isRecycled && it.width == imgW && it.height == imgH && it.isMutable }
+                    ?: Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).also {
+                        cachedFrame?.recycle()
+                        cachedFrame = it
+                    }
+                if (paddedW == imgW) {
+                    buf.rewind()
+                    target.copyPixelsFromBuffer(buf)
+                } else {
+                    val stage = stagingFrame?.takeIf { !it.isRecycled && it.width == paddedW && it.height == imgH && it.isMutable }
+                        ?: Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888).also {
+                            stagingFrame?.recycle()
+                            stagingFrame = it
+                        }
+                    buf.rewind()
+                    stage.copyPixelsFromBuffer(buf)
+                    val canvas = android.graphics.Canvas(target)
+                    canvas.drawBitmap(stage, 0f, 0f, null)
+                }
+                lastFrameAtMs = now
             }
         } catch (_: Throwable) {
-            null
         } finally {
             image.close()
-        }
-        if (bitmap != null) {
-            synchronized(lock) {
-                if (stopped.get()) {
-                    bitmap.recycle()
-                } else {
-                    cachedFrame?.recycle()
-                    cachedFrame = bitmap
-                    lastFrameAtMs = SystemClock.uptimeMillis()
-                }
-            }
         }
     }
 
     /** Returns an immutable copy of the newest cached GPU frame (~2-4 ms, works on static screens too). */
     fun latestBitmap(): Bitmap? {
+        lastRequestedAtMs = SystemClock.uptimeMillis()
         val reader = imageReader
         if (reader != null && !stopped.get()) {
-            drainLatest(reader)
+            drainLatest(reader, force = true)
         }
         synchronized(lock) {
             val frame = cachedFrame?.takeIf { !it.isRecycled } ?: return null
@@ -147,13 +158,20 @@ class MediaProjectionStream(private val context: Context) {
             imageReader = null
             projection = null
             thread = null
+            stagingFrame?.recycle()
+            stagingFrame = null
             cachedFrame?.recycle()
             cachedFrame = null
             lastFrameAtMs = 0L
+            lastRequestedAtMs = 0L
         }
         runCatching { vdToRelease?.release() }
         runCatching { readerToClose?.close() }
         runCatching { mpToStop?.stop() }
         threadToQuit?.quitSafely()
+    }
+
+    private companion object {
+        const val ACTIVE_DEMAND_WINDOW_MS = 2000L
     }
 }

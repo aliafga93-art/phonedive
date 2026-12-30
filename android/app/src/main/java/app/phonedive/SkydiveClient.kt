@@ -1,6 +1,9 @@
 package app.phonedive
 
 import android.accessibilityservice.AccessibilityService
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
@@ -325,12 +328,17 @@ class SkydiveClient(
         ensureWebRtcInit()
         // Reuse existing EglBase across rejoins so the kept screen capture stays valid!
         val egl = eglBase ?: EglBase.create().also { eglBase = it }
+        val hwAec = AcousticEchoCanceler.isAvailable()
+        val hwNs = NoiseSuppressor.isAvailable()
         val adm = JavaAudioDeviceModule.builder(svc.applicationContext)
-            .setUseHardwareAcousticEchoCanceler(true)
-            .setUseHardwareNoiseSuppressor(true)
+            .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            .setUseLowLatency(true)
+            .setUseHardwareAcousticEchoCanceler(hwAec)
+            .setUseHardwareNoiseSuppressor(hwNs)
             .setSamplesReadyCallback { if (SkydiveQuiet.isLoud(it.data)) heardAtSec = nowSec() }
             .createAudioDeviceModule()
         audioDeviceModule = adm
+        L.i(TAG, "skydive: audio module ready (hwAec=$hwAec, hwNs=$hwNs, lowLatency=true)")
 
         val projectionGrant = svc.pendingProjectionIntent?.also { svc.pendingProjectionIntent = null }
         if (projectionGrant == null && screenCapturer == null && !svc.prefs.screenshotConsent) {
@@ -387,7 +395,14 @@ class SkydiveClient(
         // Start with hardware audio recording OFF (Joyride SkydivePeer pattern) so Type-Only / pre-muted sessions never record mic!
         pc.setAudioRecording(false)
 
-        val aSource = f.createAudioSource(MediaConstraints())
+        val audioConstraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
+        }
+        val aSource = f.createAudioSource(audioConstraints)
         val aTrack = f.createAudioTrack("mic", aSource).apply { setEnabled(false) }
         audioSource = aSource
         audioTrack = aTrack
@@ -445,9 +460,10 @@ class SkydiveClient(
         })
 
         val offer = createOfferSdp(pc)
-        setLocalSdp(pc, offer)
+        val tunedOffer = SessionDescription(offer.type, SkydiveAudioSdp.tuneOpus(offer.description))
+        setLocalSdp(pc, tunedOffer)
         withTimeoutOrNull(3000) { iceComplete.await() }
-        val localSdp = pc.localDescription?.description ?: offer.description
+        val localSdp = pc.localDescription?.description ?: tunedOffer.description
 
         val (rawW, rawH) = svc.screen.size()
         val (targetW, targetH) = if (useHardwareStream) {
@@ -677,11 +693,12 @@ class SkydiveClient(
                 try {
                     val scaled = bmp
                     try {
-                        val hash = sampleBitmapHash(scaled)
+                        val argb = fillArgbScratch(scaled)
+                        val hash = sampleArgbHash(argb, scaled.width, scaled.height)
                         val t = nowSec()
                         val due = wantedFrame || (t - sentAtSec >= 0.95) || (!scene.shown && t - switchedAtSec >= 0.3)
                         if (due || hash != lastFrameHash) {
-                            val i420 = bitmapToI420(scaled)
+                            val i420 = argbToI420(argb, scaled.width, scaled.height)
                             val frame = VideoFrame(i420, 0, System.nanoTime())
                             vSource.capturerObserver.onFrameCaptured(frame)
                             frame.release()
@@ -1132,17 +1149,27 @@ class SkydiveClient(
         }
     }
 
-    private fun sampleBitmapHash(bmp: Bitmap): Long {
-        val w = bmp.width
-        val h = bmp.height
+    private var argbScratch = IntArray(0)
+    private var yRowScratch = ByteArray(0)
+    private var uvRowScratch = ByteArray(0)
+
+    private fun fillArgbScratch(bmp: Bitmap): IntArray {
+        val needed = bmp.width * bmp.height
+        if (argbScratch.size < needed) argbScratch = IntArray(needed)
+        bmp.getPixels(argbScratch, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        return argbScratch
+    }
+
+    private fun sampleArgbHash(argb: IntArray, w: Int, h: Int): Long {
         val stepX = (w / 24).coerceAtLeast(1)
         val stepY = (h / 36).coerceAtLeast(1)
         var hval = 1125899906842597L
         var y = 0
         while (y < h) {
+            val rowOff = y * w
             var x = 0
             while (x < w) {
-                val px = bmp.getPixel(x, y) and 0x00F8F8F8
+                val px = argb[rowOff + x] and 0x00F8F8F8
                 hval = hval * 31L + px.toLong()
                 x += stepX
             }
@@ -1151,12 +1178,11 @@ class SkydiveClient(
         return hval
     }
 
-    private fun bitmapToI420(bmp: Bitmap): JavaI420Buffer {
-        val width = bmp.width
-        val height = bmp.height
+    private fun argbToI420(argb: IntArray, width: Int, height: Int): JavaI420Buffer {
         val i420 = JavaI420Buffer.allocate(width, height)
-        val argb = IntArray(width * height)
-        bmp.getPixels(argb, 0, width, 0, 0, width, height)
+        if (yRowScratch.size < width) yRowScratch = ByteArray(width)
+        val halfW = (width + 1) shr 1
+        if (uvRowScratch.size < halfW * 2) uvRowScratch = ByteArray(halfW * 2)
 
         val yBuf = i420.dataY
         val uBuf = i420.dataU
@@ -1164,28 +1190,39 @@ class SkydiveClient(
         val yStride = i420.strideY
         val uStride = i420.strideU
         val vStride = i420.strideV
+        val yRowArr = yRowScratch
+        val uRowArr = uvRowScratch
 
         for (j in 0 until height) {
             val rowOff = j * width
-            val yRow = j * yStride
-            val uvRow = (j shr 1) * uStride
-            val vvRow = (j shr 1) * vStride
+            val isEvenRow = (j and 1) == 0
+            var uvCol = 0
             for (i in 0 until width) {
                 val px = argb[rowOff + i]
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
                 val yVal = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yBuf.put(yRow + i, yVal.coerceIn(0, 255).toByte())
-                if ((j and 1) == 0 && (i and 1) == 0) {
+                yRowArr[i] = yVal.coerceIn(0, 255).toByte()
+                if (isEvenRow && (i and 1) == 0) {
                     val uVal = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
                     val vVal = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    val col = i shr 1
-                    uBuf.put(uvRow + col, uVal.coerceIn(0, 255).toByte())
-                    vBuf.put(vvRow + col, vVal.coerceIn(0, 255).toByte())
+                    uRowArr[uvCol] = uVal.coerceIn(0, 255).toByte()
+                    uRowArr[halfW + uvCol] = vVal.coerceIn(0, 255).toByte()
+                    uvCol++
                 }
             }
+            yBuf.position(j * yStride)
+            yBuf.put(yRowArr, 0, width)
+            if (isEvenRow) {
+                val uvRow = j shr 1
+                uBuf.position(uvRow * uStride)
+                uBuf.put(uRowArr, 0, uvCol)
+                vBuf.position(uvRow * vStride)
+                vBuf.put(uRowArr, halfW, uvCol)
+            }
         }
+        yBuf.rewind(); uBuf.rewind(); vBuf.rewind()
         return i420
     }
 

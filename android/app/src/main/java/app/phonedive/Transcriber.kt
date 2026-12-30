@@ -8,8 +8,10 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
 import okhttp3.Request
@@ -58,9 +60,14 @@ internal fun cleanSttNoiseLabel(raw: String): String {
 class SileroVad(private val context: Context) {
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
+    private var srTensor: OnnxTensor? = null
     private var failed = false
     private val state = FloatArray(2 * 128)
     private val window = FloatArray(CONTEXT + FRAME) // The model needs the last 64 samples of the frame before.
+    private val windowBuf = FloatBuffer.wrap(window)
+    private val stateBuf = FloatBuffer.wrap(state)
+    private val inputShape = longArrayOf(1, (CONTEXT + FRAME).toLong())
+    private val stateShape = longArrayOf(2, 1, 128)
     private var noise = 120.0
 
     @Synchronized
@@ -76,6 +83,7 @@ class SileroVad(private val context: Context) {
             }
             val bytes = context.assets.open("vad/silero_vad.onnx").use { it.readBytes() }
             session = e.createSession(bytes, opts)
+            srTensor = OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(16000L)), longArrayOf())
             env = e
             L.i(TAG, "Silero VAD loaded in ${SystemClock.uptimeMillis() - t0} ms")
             true
@@ -98,17 +106,27 @@ class SileroVad(private val context: Context) {
         if (!load()) return energy(rms)
         val e = env!!
         val s = session!!
+        val sr = srTensor ?: return energy(rms)
         System.arraycopy(window, FRAME, window, 0, CONTEXT)
         for (i in 0 until FRAME) window[CONTEXT + i] = frame[i] / 32768f
+        windowBuf.clear()
+        stateBuf.clear()
         return runCatching {
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(window), longArrayOf(1, (CONTEXT + FRAME).toLong())).use { x ->
-                OnnxTensor.createTensor(e, FloatBuffer.wrap(state), longArrayOf(2, 1, 128)).use { st ->
-                    OnnxTensor.createTensor(e, LongBuffer.wrap(longArrayOf(16000L)), longArrayOf()).use { sr ->
-                        s.run(mapOf("input" to x, "state" to st, "sr" to sr)).use { res ->
+            OnnxTensor.createTensor(e, windowBuf, inputShape).use { x ->
+                OnnxTensor.createTensor(e, stateBuf, stateShape).use { st ->
+                    s.run(mapOf("input" to x, "state" to st, "sr" to sr)).use { res ->
+                        val nextTensor = res[1] as? OnnxTensor
+                        if (nextTensor != null) {
+                            nextTensor.floatBuffer.get(state, 0, state.size)
+                        } else {
                             @Suppress("UNCHECKED_CAST")
                             val next = res[1].value as Array<Array<FloatArray>>
                             System.arraycopy(next[0][0], 0, state, 0, 128)
                             System.arraycopy(next[1][0], 0, state, 128, 128)
+                        }
+                        val outTensor = res[0] as? OnnxTensor
+                        if (outTensor != null) outTensor.floatBuffer.get(0)
+                        else {
                             @Suppress("UNCHECKED_CAST")
                             (res[0].value as Array<FloatArray>)[0][0]
                         }
@@ -117,6 +135,8 @@ class SileroVad(private val context: Context) {
             }
         }.getOrElse {
             failed = true
+            runCatching { srTensor?.close() }
+            srTensor = null
             session = null
             L.w(TAG, "Silero VAD run failed, using the energy gate: ${it.message}")
             energy(rms)
@@ -259,6 +279,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
     private fun post(r: Run, block: () -> Unit) = main.post { if (!r.cancelled) block() }
 
     private fun loop(r: Run) {
+        if (r.testPcm == null) runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         val startedAt = SystemClock.uptimeMillis()
         val src: Source? = r.testPcm?.let { FileSource(it) } ?: openMic(r)
         if (src == null) {
@@ -550,17 +571,30 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
     private fun openMic(r: Run): Source? {
         val rate = 16000
         val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val wantDuplex = prefs.nativeAecEnabled && AcousticEchoCanceler.isAvailable()
+        val source = if (wantDuplex) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
         // The wake word or the Android recognizer can hold the microphone for a moment. Try again a few times.
         for (attempt in 0 until 6) {
             if (!r.alive) return null
+            val chosenSource = if (attempt >= 3 && wantDuplex) MediaRecorder.AudioSource.MIC else source
             val rec = runCatching {
-                AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, SileroVad.FRAME * 16))
+                AudioRecord(chosenSource, rate, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, SileroVad.FRAME * 12))
             }.getOrNull()
             if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                val effects = MicEffects.attach(
+                    rec.audioSessionId,
+                    enableAec = chosenSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    enableNs = true,
+                    enableAgc = true,
+                )
                 val started = runCatching { rec.startRecording(); rec.recordingState == AudioRecord.RECORDSTATE_RECORDING }
                     .getOrDefault(false)
-                if (started) return MicSource(rec)
+                if (started) {
+                    L.i(TAG, "stt: mic open 16kHz (duplex=${chosenSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION}, ${effects.summary()})")
+                    return MicSource(rec, effects)
+                }
+                effects.release()
             }
             runCatching { rec?.release() }
             runCatching { Thread.sleep(150) }
@@ -568,7 +602,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         return null
     }
 
-    private class MicSource(private val rec: AudioRecord) : Source {
+    private class MicSource(private val rec: AudioRecord, private val effects: MicEffects) : Source {
         private var closed = false
         override fun read(buf: ShortArray): Int {
             var got = 0
@@ -583,6 +617,7 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
             if (closed) return
             closed = true
             runCatching { rec.stop() }
+            runCatching { effects.release() }
             runCatching { rec.release() }
         }
     }
@@ -639,13 +674,13 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         private const val SPEECH = 1
         private const val AWAIT = 2
         private const val FRAME_MS = 32
-        private const val FRAMES_PER_MESSAGE = 3   // 96 ms of audio in one message
+        private const val FRAMES_PER_MESSAGE = 2   // 64 ms of audio in one message (faster streaming response)
         private const val PRE_ROLL_FRAMES = 16     // 512 ms before the detected start of speech
         private const val START_PROB = 0.5f
         private const val END_PROB = 0.35f
-        private const val START_FRAMES = 3         // 96 ms of speech starts an utterance
+        private const val START_FRAMES = 2         // 64 ms of speech starts an utterance
         private const val SETUP_TIMEOUT_MS = 4000L
-        private const val FINAL_GRACE_MS = 350L
+        private const val FINAL_GRACE_MS = 220L
         private const val FINAL_TIMEOUT_MS = 4000L
         private const val MAX_TURN_MS = 60_000L
         private const val KEEP_CLIPS = 10

@@ -7,7 +7,16 @@ import android.os.SystemClock
 
 /** Finds an installed app by the name the user or the model says, in English or Arabic. */
 class Apps(private val context: Context) {
-    @Volatile private var cache: List<Triple<String, String, ComponentName>> = emptyList() // (normLabel, rawLabel, component)
+    private data class AppEntry(
+        val norm: String,
+        val compact: String,
+        val phonetic: String,
+        val pkgCompact: String,
+        val raw: String,
+        val component: ComponentName,
+    )
+
+    @Volatile private var cache: List<AppEntry> = emptyList()
     @Volatile private var labelCache: List<String> = emptyList()
     @Volatile private var loadedAt = 0L
     @Volatile private var loading = false
@@ -51,14 +60,23 @@ class Apps(private val context: Context) {
         Thread { runCatching { load() }; loading = false }.start()
     }
 
-    private fun load(): List<Triple<String, String, ComponentName>> {
+    private fun load(): List<AppEntry> {
         val pm = context.packageManager
         val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val labels = ArrayList<String>()
         val fresh = pm.queryIntentActivities(main, 0).map {
             val label = it.loadLabel(pm).toString().trim()
             if (label.length in 2..30 && label.any { c -> c in 'A'..'Z' || c in 'a'..'z' }) labels += label
-            Triple(Words.norm(label), label, ComponentName(it.activityInfo.packageName, it.activityInfo.name))
+            val norm = Words.norm(label)
+            val pkg = it.activityInfo.packageName
+            AppEntry(
+                norm = norm,
+                compact = norm.replace(" ", ""),
+                phonetic = phoneticKey(norm),
+                pkgCompact = pkg.lowercase().replace(".", ""),
+                raw = label,
+                component = ComponentName(pkg, it.activityInfo.name),
+            )
         }
         labelCache = labels.distinct()
         cache = fresh
@@ -70,7 +88,7 @@ class Apps(private val context: Context) {
     fun labels(): List<String> = labelCache
 
     /** The cached list at once; a stale list refreshes in the background for the next request. */
-    private fun list(): List<Triple<String, String, ComponentName>> {
+    private fun list(): List<AppEntry> {
         if (cache.isEmpty()) return load()
         if (SystemClock.uptimeMillis() - loadedAt > 120_000) preload()
         return cache
@@ -83,7 +101,7 @@ class Apps(private val context: Context) {
 
     /** Returns all distinct installed launcher app labels (sorted) for LLM fallback when a query has no direct match. */
     fun allLabels(limit: Int = 80): List<String> =
-        list().map { it.second }.distinct().sorted().take(limit)
+        list().map { it.raw }.distinct().sorted().take(limit)
 
     fun find(name: String): ComponentName? {
         val cleaned = BilingualAppMatch.stripWrappers(Words.norm(name))
@@ -91,32 +109,32 @@ class Apps(private val context: Context) {
         val q = arabic[cleaned] ?: cleaned
         val qCompact = q.replace(" ", "")
         val apps = list()
-        apps.firstOrNull { it.first == q }?.let { return it.third }
-        apps.firstOrNull { it.first.replace(" ", "") == qCompact }?.let { return it.third }
-        apps.firstOrNull { it.first.startsWith(q) }?.let { return it.third }
-        if (q.length >= 3) apps.firstOrNull { it.first.contains(q) }?.let { return it.third }
+        apps.firstOrNull { it.norm == q }?.let { return it.component }
+        apps.firstOrNull { it.compact == qCompact }?.let { return it.component }
+        apps.firstOrNull { it.norm.startsWith(q) }?.let { return it.component }
+        if (q.length >= 3) apps.firstOrNull { it.norm.contains(q) }?.let { return it.component }
         // Check normalized package name (e.g. "youtube music" -> com.google.android.apps.youtube.music) BEFORE loose single-word substring match.
         if (qCompact.length >= 3) {
-            apps.firstOrNull { it.third.packageName.lowercase().replace(".", "").contains(qCompact) }?.let { return it.third }
+            apps.firstOrNull { it.pkgCompact.contains(qCompact) }?.let { return it.component }
         }
-        if (q.length >= 4) apps.firstOrNull { it.first.length >= 4 && q.contains(it.first) }?.let { return it.third }
+        if (q.length >= 4) apps.firstOrNull { it.norm.length >= 4 && q.contains(it.norm) }?.let { return it.component }
 
         // General Arabic<->English consonant-skeleton + concept-word + token-overlap match
         // (e.g. "بن العميد" -> "Al Ameed Coffee", "قهوة ديمتريز" -> "Dimitri's Coffee", "المسافر" -> "Almosafer").
-        BilingualAppMatch.bestMatch(q, apps.map { it.second to it.third })?.let { return it }
+        BilingualAppMatch.bestMatch(q, apps.map { it.raw to it.component })?.let { return it }
 
         // Whole-string Latin phonetic + Levenshtein fallback (e.g., "Almusafer" / "Al Mosafer" -> "Almosafer")
         val pq = phoneticKey(q)
         if (pq.length >= 4) {
-            apps.firstOrNull { phoneticKey(it.first) == pq }?.let { return it.third }
+            apps.firstOrNull { it.phonetic == pq }?.let { return it.component }
             val maxDist = if (pq.length >= 7) 2 else 1
             var best: Pair<Int, ComponentName>? = null
             for (app in apps) {
-                val pa = phoneticKey(app.first)
+                val pa = app.phonetic
                 if (pa.length < 4) continue
                 val d = editDistance(pq, pa)
                 if (d <= maxDist && (best == null || d < best.first)) {
-                    best = d to app.third
+                    best = d to app.component
                 }
             }
             if (best != null) return best.second
@@ -128,17 +146,19 @@ class Apps(private val context: Context) {
     fun search(query: String, limit: Int = 15): List<String> {
         val apps = list()
         val cleaned = BilingualAppMatch.stripWrappers(Words.norm(query))
-        if (cleaned.isEmpty()) return apps.map { it.second }.distinct().sorted().take(limit)
+        if (cleaned.isEmpty()) return apps.map { it.raw }.distinct().sorted().take(limit)
         val q = arabic[cleaned] ?: cleaned
         val pq = phoneticKey(q)
         val qCompact = q.replace(" ", "")
         val scored = ArrayList<Pair<Int, String>>()
-        for ((norm, raw, comp) in apps) {
-            val pNorm = phoneticKey(norm)
+        for (entry in apps) {
+            val norm = entry.norm
+            val raw = entry.raw
+            val pNorm = entry.phonetic
             val bi = BilingualAppMatch.scorePair(q, raw)
             val score = when {
-                norm == q || norm.replace(" ", "") == qCompact -> 0
-                norm.startsWith(q) || norm.contains(q) || comp.packageName.lowercase().contains(qCompact) -> 1
+                norm == q || entry.compact == qCompact -> 0
+                norm.startsWith(q) || norm.contains(q) || entry.pkgCompact.contains(qCompact) -> 1
                 bi.isConfident -> 2 - minOf(1, bi.distinctiveMatches / 2)
                 pq.length >= 3 && pNorm == pq -> 2
                 bi.totalPoints >= 2 -> 3

@@ -55,6 +55,10 @@ class ChatGptPlanner(
 ) : Planner {
     override val name = "chatgpt:$model:$effort"
 
+    override suspend fun warm(system: String) {
+        Http.warmHost("https://api.openai.com/")
+    }
+
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
         val token = auth.bearerToken()
         val content = JSONArray().put(JSONObject().put("type", "input_text").put("text", turn.text))
@@ -126,6 +130,10 @@ class ChatGptPlanner(
  */
 class DeepSeekPlanner(private val key: String, private val model: String) : Planner {
     override val name = "deepseek:$model"
+
+    override suspend fun warm(system: String) {
+        Http.warmHost("https://api.deepseek.com/")
+    }
 
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
         val wantImage = turn.image != null && model !in textOnlyModels
@@ -204,30 +212,88 @@ class DeepSeekPlanner(private val key: String, private val model: String) : Plan
 }
 
 /**
- * 3. Gemini 3.8 Flash Planner (Free Google AI Studio tier, native multimodal vision+text SSE streaming).
+ * 3. Gemini Multimodal Planner (Gemini 2.5 / 3.x / 3.8 / 4.x) with native vision+text SSE streaming,
+ * per-model `thinkingConfig` compatibility (`thinkingLevel` vs `thinkingBudget`), and automatic 400 fallback.
  */
 class GeminiFlashPlanner(private val key: String, private val model: String) : Planner {
     override val name = "gemini:$model"
 
+    override suspend fun warm(system: String) {
+        Http.warmHost("https://generativelanguage.googleapis.com/")
+    }
+
     override suspend fun stream(turn: Turn, onText: (String) -> Unit) {
+        var emitted = false
+        val tracking: (String) -> Unit = { chunk ->
+            if (chunk.isNotEmpty()) emitted = true
+            onText(chunk)
+        }
+        val initialMode = learnedThinkingModes[model] ?: GeminiCapabilities.thinkingModeFor(model)
+        val startedMs = android.os.SystemClock.uptimeMillis()
+        try {
+            streamOnce(turn, initialMode, tracking)
+            // If thinking exhausted output tokens with 0 visible command text, retry once without thinking.
+            if (turn.thinking && !emitted && initialMode != GeminiThinkingMode.NONE) {
+                L.w("PhoneDive", "Gemini $model thinking turn emitted 0 content -> retrying fast")
+                streamOnce(turn, GeminiThinkingMode.NONE, tracking)
+            }
+        } catch (e: PlannerError) {
+            val msg = e.message.orEmpty().lowercase()
+            val thinkingMismatch = !emitted && ("http 400" in msg) && (
+                "thinking" in msg || "budget" in msg || "level" in msg || "unknown" in msg || "invalid" in msg
+            )
+            if (thinkingMismatch) {
+                val fallback = when (initialMode) {
+                    GeminiThinkingMode.LEVEL -> GeminiThinkingMode.BUDGET
+                    GeminiThinkingMode.BUDGET -> GeminiThinkingMode.LEVEL
+                    GeminiThinkingMode.NONE -> GeminiThinkingMode.NONE
+                }
+                if (fallback != initialMode) {
+                    try {
+                        streamOnce(turn, fallback, tracking)
+                        learnedThinkingModes[model] = fallback
+                        return
+                    } catch (e2: PlannerError) {
+                        if (emitted) throw e2
+                    }
+                }
+                if (initialMode != GeminiThinkingMode.NONE) {
+                    learnedThinkingModes[model] = GeminiThinkingMode.NONE
+                    streamOnce(turn, GeminiThinkingMode.NONE, tracking)
+                    return
+                }
+            }
+            throw e
+        } finally {
+            GeminiStats.recordStep(android.os.SystemClock.uptimeMillis() - startedMs)
+        }
+    }
+
+    private suspend fun streamOnce(
+        turn: Turn,
+        thinkingMode: GeminiThinkingMode,
+        onText: (String) -> Unit,
+    ) {
         val parts = JSONArray().put(JSONObject().put("text", turn.text))
         turn.image?.let {
             parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", it)))
         }
-        val thinkingCfg = JSONObject().put("thinkingBudget", if (turn.thinking) 512 else 0)
-        if (turn.thinking) thinkingCfg.put("includeThoughts", false)
+        val genCfg = JSONObject()
+            .put("temperature", 0.15)
+            .put("maxOutputTokens", GeminiCapabilities.maxOutputTokens(model, turn.thinking))
+        GeminiCapabilities.buildThinkingConfig(model, turn.thinking, thinkingMode)?.let {
+            genCfg.put("thinkingConfig", it)
+        }
         val body = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", turn.system))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put("generationConfig", JSONObject()
-                .put("temperature", 0.15)
-                .put("maxOutputTokens", if (turn.thinking) 1600 else 700)
-                .put("thinkingConfig", thinkingCfg))
+            .put("generationConfig", genCfg)
             .toString()
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=$key"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse"
         val req = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", key)
             .header("Accept", "text/event-stream")
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
@@ -243,7 +309,7 @@ class GeminiFlashPlanner(private val key: String, private val model: String) : P
                 val line = reader.readLine() ?: break
                 if (!line.startsWith("data:")) continue
                 val data = line.substring(5).trim()
-                if (data.isEmpty()) continue
+                if (data.isEmpty() || data == "[DONE]") continue
                 val text = runCatching {
                     val partsArr = JSONObject(data).getJSONArray("candidates").getJSONObject(0)
                         .getJSONObject("content").getJSONArray("parts")
@@ -259,6 +325,11 @@ class GeminiFlashPlanner(private val key: String, private val model: String) : P
                 if (!text.isNullOrEmpty()) onText(text)
             }
         }
+    }
+
+    private companion object {
+        val learnedThinkingModes: MutableMap<String, GeminiThinkingMode> =
+            java.util.Collections.synchronizedMap(HashMap())
     }
 }
 

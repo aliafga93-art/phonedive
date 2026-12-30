@@ -99,11 +99,16 @@ class AgentService : AccessibilityService(), Voice.Listener {
         )
     }
 
+    @Volatile private var lastTreeRefreshAt = 0L
     private fun scheduleBackgroundTreeRefresh() {
         if (!sessionOn || !::screen.isInitialized) return
+        if (!agent.busy && !agent.waiting) return
+        val now = SystemClock.uptimeMillis()
+        val waitMs = (160L).coerceAtLeast(250L - (now - lastTreeRefreshAt))
         treeRefreshJob?.cancel()
         treeRefreshJob = scope.launch(Dispatchers.Default) {
-            delay(90)
+            delay(waitMs)
+            lastTreeRefreshAt = SystemClock.uptimeMillis()
             screen.refreshCacheInBackground()
         }
     }
@@ -483,12 +488,13 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     suspend fun awaitIdle(quietMs: Long = 220, maxMs: Long = 1500) {
         val start = SystemClock.uptimeMillis()
-        delay(60)
+        delay(35)
         while (SystemClock.uptimeMillis() - start < maxMs) {
             // Count the quiet time from the action, not from an old event: an old event made this
-            // return after 60 ms, before the new screen showed.
-            if (SystemClock.uptimeMillis() - maxOf(lastEventAt, start) >= quietMs) return
-            delay(35)
+            // return immediately, before the new screen showed.
+            val idleFor = SystemClock.uptimeMillis() - maxOf(lastEventAt, start)
+            if (idleFor >= quietMs) return
+            delay((quietMs - idleFor).coerceIn(15L, 25L))
         }
     }
 
@@ -591,7 +597,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
 
     companion object {
         const val TAG = "PhoneDive"
-        const val DEBUG_ACTION = "app.phonedive.DEBUG"
+        const val DEBUG_ACTION = "app.phonedive.fast.DEBUG"
         const val RESUME_WINDOW_MS = 15 * 60_000L
         @Volatile var instance: AgentService? = null
         @Volatile var onStateChanged: (() -> Unit)? = null

@@ -7,9 +7,9 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
@@ -211,16 +211,21 @@ class OpenAIRealtimeClient(
             return
         }
         lastFrameAt = now
-        scope.launch(Dispatchers.Main) { pushScreenNow(force) }
+        scope.launch(Dispatchers.Default) { pushScreenNow(force) }
     }
 
-    private suspend fun pushScreenNow(force: Boolean, snapshot: Observation? = null): Int = withContext(Dispatchers.Main) {
-        if (!sessionReady || closed) return@withContext 0
+    private suspend fun pushScreenNow(force: Boolean, snapshot: Observation? = null): Int {
+        if (!sessionReady || closed) return 0
         val sourceSocket = sockId
-        val obs = snapshot ?: svc.screen.tree()
-        if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext 0
+        val obs = snapshot ?: withContext(Dispatchers.Default) { svc.screen.tree() }
+        if (!force && obs.fingerprint == lastFrameFingerprint) return 0
         lastFrameAt = SystemClock.uptimeMillis()
-        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (svc.prefs.setOfMarks && snapshot != null) obs else null)
+        val somObs = if (svc.prefs.setOfMarks && snapshot != null) obs else null
+        val b64 = if (svc.projectionStream.isActive) {
+            svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs)
+        } else {
+            withContext(Dispatchers.Main) { svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs) }
+        }
         if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
             lastFrameFingerprint = obs.fingerprint
             send(JSONObject()
@@ -232,8 +237,9 @@ class OpenAIRealtimeClient(
                         .put("type", "input_image")
                         .put("image_url", "data:image/jpeg;base64,$b64"))))
                 .toString())
-            b64.length * 3 / 4
-        } else 0
+            return b64.length * 3 / 4
+        }
+        return 0
     }
 
     override fun stopPlayback() {
@@ -381,16 +387,19 @@ class OpenAIRealtimeClient(
         val transcription = JSONObject().put("model", "gpt-4o-mini-transcribe")
         VoiceLanguages.iso639Code(svc.prefs.languageMode)?.let { transcription.put("language", it) }
 
+        val noiseType = if (AudioRouting.isHeadsetConnected(svc)) "near_field" else "far_field"
+        val silenceMs = svc.prefs.pauseMs.coerceIn(350, 1200)
         val pcmFormat = JSONObject().put("type", "audio/pcm").put("rate", 24000)
         val audio = JSONObject()
             .put("input", JSONObject()
                 .put("format", pcmFormat)
+                .put("noise_reduction", JSONObject().put("type", noiseType))
                 .put("transcription", transcription)
                 .put("turn_detection", JSONObject()
                     .put("type", "server_vad")
-                    .put("threshold", 0.55)
-                    .put("prefix_padding_ms", 300)
-                    .put("silence_duration_ms", 550)
+                    .put("threshold", 0.50)
+                    .put("prefix_padding_ms", 240)
+                    .put("silence_duration_ms", silenceMs)
                     .put("create_response", true)
                     .put("interrupt_response", true)))
             .put("output", JSONObject()
@@ -800,7 +809,7 @@ class OpenAIRealtimeClient(
         if (audioTrack != null) return
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val comm = svc.prefs.liveMicSource == "comm"
+        val comm = MicModeResolver.useDuplex(svc.prefs.liveMicSource, AcousticEchoCanceler.isAvailable())
         val track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(if (comm) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT)
@@ -811,7 +820,7 @@ class OpenAIRealtimeClient(
                 .setSampleRate(sampleRate)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                 .build())
-            .setBufferSizeInBytes(maxOf(minBuf * 2, 16384))
+            .setBufferSizeInBytes(maxOf(minBuf, 8192))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build().apply { play() }
         audioTrack = track
@@ -836,17 +845,19 @@ class OpenAIRealtimeClient(
     @SuppressLint("MissingPermission")
     private fun startMicLoop() {
         recorderJob?.cancel()
-        recorderJob = scope.launch {
+        recorderJob = scope.launch(Dispatchers.IO) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val rate = 24000
             val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val chunkBytes = 4800 // 100 ms of 24 kHz 16-bit mono PCM
+            val chunkBytes = 1920 // 40 ms of 24 kHz 16-bit mono PCM (cuts capture latency by 60ms vs 100ms chunks)
             var rec: AudioRecord? = null
-            val comm = svc.prefs.liveMicSource == "comm"
+            val comm = MicModeResolver.useDuplex(svc.prefs.liveMicSource, AcousticEchoCanceler.isAvailable())
             val source = if (comm) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
             for (attempt in 0 until 6) {
+                val chosenSource = if (attempt >= 3 && comm) MediaRecorder.AudioSource.MIC else source
                 val candidate = runCatching {
-                    AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, chunkBytes * 4))
+                    AudioRecord(chosenSource, rate, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, chunkBytes * 6))
                 }.getOrNull()
                 if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) { rec = candidate; break }
                 runCatching { candidate?.release() }
@@ -856,10 +867,16 @@ class OpenAIRealtimeClient(
                 main.post { setMicActive(false); onError("Could not open microphone for OpenAI Realtime") }
                 return@launch
             }
-            val aec = if (comm && AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
-            val ns = if (comm && NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
-            L.i(TAG, "oai-rt: mic open 24kHz (source=${if (comm) "comm" else "mic"})")
+            val effects = MicEffects.attach(
+                rec.audioSessionId,
+                enableAec = comm,
+                enableNs = true,
+                enableAgc = true,
+            )
+            val duplexActive = comm && effects.hasAec
+            L.i(TAG, "oai-rt: mic open 24kHz 40ms (duplex=$duplexActive, ${effects.summary()})")
             val buf = ByteArray(chunkBytes)
+            val payloadPrefix = "{\"type\":\"input_audio_buffer.append\",\"audio\":\""
             try {
                 rec.startRecording()
                 while (isActive && !closed && micStreaming) {
@@ -875,15 +892,17 @@ class OpenAIRealtimeClient(
                     val rms = sqrt(sumSq / (n / 2).coerceAtLeast(1))
                     onRms((rms / 900.0).toFloat().coerceIn(0f, 10f))
                     val now = SystemClock.uptimeMillis()
-                    if (!comm && now < playbackEndsAt + 350) continue
+                    // True full-duplex barge-in when hardware AEC is active; otherwise a tight 140ms echo tail.
+                    if (!duplexActive && now < playbackEndsAt + 140) continue
                     val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
-                    send("{\"type\":\"input_audio_buffer.append\",\"audio\":\"$b64\"}")
+                    val msg = StringBuilder(payloadPrefix.length + b64.length + 2)
+                        .append(payloadPrefix).append(b64).append("\"}").toString()
+                    send(msg)
                 }
             } finally {
                 runCatching { rec.stop() }
+                runCatching { effects.release() }
                 runCatching { rec.release() }
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
             }
         }
     }

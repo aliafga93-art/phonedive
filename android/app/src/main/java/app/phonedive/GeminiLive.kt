@@ -7,9 +7,9 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.CompletableDeferred
@@ -194,8 +194,7 @@ class GeminiLiveClient(
             return
         }
         lastFrameAt = now
-        // The capture hides the overlay for a moment, so it must run on the main thread.
-        scope.launch(Dispatchers.Main) { pushScreenNow(force) }
+        scope.launch(Dispatchers.Default) { pushScreenNow(force) }
     }
 
     /**
@@ -203,18 +202,29 @@ class GeminiLiveClient(
      * frame of the new screen: when the frame came later, the model read the old screen and retried.
      * 768 px at quality 75 gave the best tap accuracy in the iPhone vision test.
      */
-    private suspend fun pushScreenNow(force: Boolean, snapshot: Observation? = null): Int = withContext(Dispatchers.Main) {
-        if (!setupReady || closed) return@withContext 0
+    private suspend fun pushScreenNow(force: Boolean, snapshot: Observation? = null): Int {
+        if (!setupReady || closed) return 0
         val sourceSocket = sockId
-        val obs = snapshot ?: svc.screen.tree()
-        if (!force && obs.fingerprint == lastFrameFingerprint) return@withContext 0
+        val obs = snapshot ?: withContext(Dispatchers.Default) { svc.screen.tree() }
+        if (!force && obs.fingerprint == lastFrameFingerprint) return 0
         lastFrameAt = SystemClock.uptimeMillis()
-        val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (svc.prefs.setOfMarks && snapshot != null) obs else null)
+        val somObs = if (svc.prefs.setOfMarks && snapshot != null) obs else null
+        val b64 = if (svc.projectionStream.isActive) {
+            svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs)
+        } else {
+            withContext(Dispatchers.Main) { svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs) }
+        }
         if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
             lastFrameFingerprint = obs.fingerprint
-            send("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"$b64\"}}}")
-            b64.length * 3 / 4
-        } else 0
+            val frame = StringBuilder(b64.length + 72)
+                .append("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"")
+                .append(b64)
+                .append("\"}}}")
+                .toString()
+            send(frame)
+            return b64.length * 3 / 4
+        }
+        return 0
     }
 
     override fun stopPlayback() {
@@ -370,11 +380,11 @@ class GeminiLiveClient(
                     .put("required", JSONArray().put("source"))))
         ))
 
-        val silenceMs = svc.prefs.pauseMs.coerceIn(400, 1800)
+        val silenceMs = svc.prefs.pauseMs.coerceIn(300, 1800)
         val vad = JSONObject()
             .put("disabled", false)
-            .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-            .put("prefixPaddingMs", 300)
+            .put("endOfSpeechSensitivity", if (silenceMs <= 700) "END_SENSITIVITY_HIGH" else "END_SENSITIVITY_LOW")
+            .put("prefixPaddingMs", 200)
             .put("silenceDurationMs", silenceMs)
 
         val handle = resumptionHandle?.takeIf { SystemClock.uptimeMillis() - handleAt < HANDLE_MAX_AGE_MS }
@@ -858,7 +868,7 @@ class GeminiLiveClient(
         if (audioTrack != null) return
         val sampleRate = 24000
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val comm = svc.prefs.liveMicSource == "comm"
+        val comm = MicModeResolver.useDuplex(svc.prefs.liveMicSource, AcousticEchoCanceler.isAvailable())
         val track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(if (comm) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT)
@@ -869,7 +879,7 @@ class GeminiLiveClient(
                 .setSampleRate(sampleRate)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                 .build())
-            .setBufferSizeInBytes(maxOf(minBuf * 2, 16384))
+            .setBufferSizeInBytes(maxOf(minBuf, 8192))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build().apply { play() }
         audioTrack = track
@@ -896,20 +906,20 @@ class GeminiLiveClient(
     @SuppressLint("MissingPermission")
     private fun startMicLoop() {
         recorderJob?.cancel()
-        recorderJob = scope.launch {
+        recorderJob = scope.launch(Dispatchers.IO) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val rate = 16000
             val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val chunkBytes = 3200 // 100 ms of 16 kHz 16-bit mono PCM
+            val chunkBytes = 1280 // 40 ms of 16 kHz 16-bit mono PCM (cuts capture latency by 60ms vs 100ms chunks)
             var rec: AudioRecord? = null
-            // "comm": VOICE_COMMUNICATION, with echo cancellation from the phone, but a low level for far speech.
-            // "mic": the plain microphone at full level. The app then mutes the stream while the model speaks.
-            val comm = svc.prefs.liveMicSource == "comm"
+            val comm = MicModeResolver.useDuplex(svc.prefs.liveMicSource, AcousticEchoCanceler.isAvailable())
             val source = if (comm) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
             // The wake word can hold the microphone for a moment. Try again a few times.
             for (attempt in 0 until 6) {
+                val chosenSource = if (attempt >= 3 && comm) MediaRecorder.AudioSource.MIC else source
                 val candidate = runCatching {
-                    AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, chunkBytes * 4))
+                    AudioRecord(chosenSource, rate, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, chunkBytes * 6))
                 }.getOrNull()
                 if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) { rec = candidate; break }
                 runCatching { candidate?.release() }
@@ -919,10 +929,16 @@ class GeminiLiveClient(
                 main.post { setMicActive(false, false); onError("Could not open microphone for Live mode") }
                 return@launch
             }
-            val aec = if (comm && AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } else null
-            val ns = if (comm && NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
-            L.i(TAG, "live: microphone open (source=${if (comm) "comm" else "mic"})")
+            val effects = MicEffects.attach(
+                rec.audioSessionId,
+                enableAec = comm,
+                enableNs = true,
+                enableAgc = true,
+            )
+            val duplexActive = comm && effects.hasAec
+            L.i(TAG, "live: microphone open 16kHz 40ms (duplex=$duplexActive, ${effects.summary()})")
             val buf = ByteArray(chunkBytes)
+            val payloadPrefix = "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\""
             var peak = 0.0
             var lastLogAt = SystemClock.uptimeMillis()
             try {
@@ -946,16 +962,17 @@ class GeminiLiveClient(
                         peak = 0.0
                         lastLogAt = now
                     }
-                    // With no echo cancellation, the model must not hear its own voice from the speaker.
-                    if (!comm && now < playbackEndsAt + 350) continue
+                    // True full-duplex barge-in when hardware AEC is active; otherwise a tight 140ms echo tail.
+                    if (!duplexActive && now < playbackEndsAt + 140) continue
                     val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
-                    send("{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"$b64\"}}}")
+                    val msg = StringBuilder(payloadPrefix.length + b64.length + 3)
+                        .append(payloadPrefix).append(b64).append("\"}}}").toString()
+                    send(msg)
                 }
             } finally {
                 runCatching { rec.stop() }
+                runCatching { effects.release() }
                 runCatching { rec.release() }
-                runCatching { aec?.release() }
-                runCatching { ns?.release() }
             }
         }
     }
