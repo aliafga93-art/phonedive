@@ -22,8 +22,12 @@ class GeminiCatalogTest {
         val g4Fast = GeminiCapabilities.buildThinkingConfig("gemini-4-hydrogen", thinking = false)!!
         assertEquals("MINIMAL", g4Fast.getString("thinkingLevel"))
         val g4Think = GeminiCapabilities.buildThinkingConfig("gemini-4-neon", thinking = true)!!
-        assertEquals("LOW", g4Think.getString("thinkingLevel"))
+        assertEquals("MEDIUM", g4Think.getString("thinkingLevel"))
         assertFalse(g4Think.getBoolean("includeThoughts"))
+        val pro31Fast = GeminiCapabilities.buildThinkingConfig("gemini-3.1-pro", thinking = false)!!
+        assertEquals("LOW", pro31Fast.getString("thinkingLevel"))
+        val pro31Think = GeminiCapabilities.buildThinkingConfig("gemini-3.1-pro", thinking = true)!!
+        assertEquals("MEDIUM", pro31Think.getString("thinkingLevel"))
 
         val proFast = GeminiCapabilities.buildThinkingConfig("gemini-2.5-pro", thinking = false)!!
         assertEquals(128, proFast.getInt("thinkingBudget"))
@@ -36,6 +40,7 @@ class GeminiCatalogTest {
 
     @Test fun liveModelIdDetectionCoversCurrentAndFutureModels() {
         assertTrue(GeminiCapabilities.isLiveModelId("gemini-live-1"))
+        assertTrue(GeminiCapabilities.isLiveModelId("gemini-live-duplex-1"))
         assertTrue(GeminiCapabilities.isLiveModelId("gemini-4-live"))
         assertTrue(GeminiCapabilities.isLiveModelId("gemini-3.8-live"))
         assertTrue(GeminiCapabilities.isLiveModelId("gemini-4.5-live-preview"))

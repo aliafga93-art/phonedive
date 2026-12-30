@@ -131,13 +131,21 @@ object GeminiCapabilities {
     ): JSONObject? {
         val mode = overrideMode ?: thinkingModeFor(modelId)
         val m = modelId.trim().lowercase(Locale.US)
+        val isPro = m.contains("pro")
         return when (mode) {
             GeminiThinkingMode.NONE -> null
-            GeminiThinkingMode.LEVEL -> JSONObject()
-                .put("thinkingLevel", if (thinking) "LOW" else "MINIMAL")
-                .apply { if (thinking) put("includeThoughts", false) }
+            GeminiThinkingMode.LEVEL -> {
+                val lvl = when {
+                    thinking && (isPro || m.startsWith("gemini-4-neon")) -> "MEDIUM"
+                    thinking || isPro -> "LOW"
+                    else -> "MINIMAL"
+                }
+                JSONObject()
+                    .put("thinkingLevel", lvl)
+                    .apply { if (thinking) put("includeThoughts", false) }
+            }
             GeminiThinkingMode.BUDGET -> {
-                val budget = if (thinking) 512 else if (m.contains("pro")) 128 else 0
+                val budget = if (thinking) 512 else if (isPro) 128 else 0
                 JSONObject()
                     .put("thinkingBudget", budget)
                     .apply { if (thinking) put("includeThoughts", false) }
@@ -148,7 +156,7 @@ object GeminiCapabilities {
     fun maxOutputTokens(modelId: String, thinking: Boolean): Int {
         val m = modelId.trim().lowercase(Locale.US)
         return when {
-            thinking && m.contains("pro") -> 2048
+            thinking && (m.contains("pro") || m.startsWith("gemini-4-carbon") || m.startsWith("gemini-4-neon")) -> 2048
             thinking -> 1600
             else -> 700
         }
@@ -166,13 +174,16 @@ object GeminiCatalog {
     val curatedPlanner: List<GeminiModelInfo> = listOf(
         GeminiModelInfo("gemini-3.8-flash", "Gemini 3.8 Flash", GeminiModelKind.PLANNER, description = "Fast multimodal default"),
         GeminiModelInfo("gemini-4-hydrogen", "Gemini 4 Hydrogen", GeminiModelKind.PLANNER, description = "Gemini 4 fast agentic"),
-        GeminiModelInfo("gemini-4-carbon", "Gemini 4 Carbon", GeminiModelKind.PLANNER, description = "Gemini 4 balanced reasoning"),
+        GeminiModelInfo("gemini-4-carbon", "Gemini 4 Carbon", GeminiModelKind.PLANNER, description = "Gemini 4 flagship reasoning"),
         GeminiModelInfo("gemini-4-neon", "Gemini 4 Neon", GeminiModelKind.PLANNER, description = "Gemini 4 deep reasoning"),
+        GeminiModelInfo("gemini-3.1-pro", "Gemini 3.1 Pro", GeminiModelKind.PLANNER, description = "Pro-tier reasoning & UI understanding"),
+        GeminiModelInfo("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", GeminiModelKind.PLANNER, description = "Preview Pro reasoning model"),
         GeminiModelInfo("gemini-2.5-flash", "Gemini 2.5 Flash", GeminiModelKind.PLANNER, description = "Fast low-cost fallback"),
         GeminiModelInfo("gemini-2.5-pro", "Gemini 2.5 Pro", GeminiModelKind.PLANNER, description = "Complex multi-step tasks"),
     )
 
     val curatedLive: List<GeminiModelInfo> = listOf(
+        GeminiModelInfo("gemini-live-duplex-1", "Gemini Live Duplex 1", GeminiModelKind.LIVE, description = "Full-duplex parallel audio + vision"),
         GeminiModelInfo("gemini-4-live", "Gemini 4 Live", GeminiModelKind.LIVE, description = "Latest live voice + vision"),
         GeminiModelInfo("gemini-live-1", "Gemini Live 1", GeminiModelKind.LIVE, description = "Low-latency live default"),
         GeminiModelInfo("gemini-3.8-live", "Gemini 3.8 Live", GeminiModelKind.LIVE, description = "Gemini 3.8 bidirectional live"),
