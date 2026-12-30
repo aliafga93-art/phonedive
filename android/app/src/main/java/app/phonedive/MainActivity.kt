@@ -1673,6 +1673,11 @@ class MainActivity : Activity() {
                 })
             }
             "gemini_live", "gemini_flash" -> {
+                val geminiCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12f), dp(12f), dp(12f), dp(10f))
+                    background = diveCardDrawable(d, 18f, strokeSubtle, 0xCCFFFFFF.toInt())
+                }
                 if (prefs.provider == "gemini_live") {
                     val liveModels = prefs.geminiLiveModels.map { it.id }
                     val bar = segmentedContainer()
@@ -1683,8 +1688,8 @@ class MainActivity : Activity() {
                             refresh()
                         })
                     }
-                    providerConfig.addView(bar, lp(bottom = 6))
-                    providerConfig.addView(mutedText(getString(R.string.live_reasoning)))
+                    geminiCard.addView(bar, lp(bottom = 8))
+                    geminiCard.addView(rowLabel(getString(R.string.live_reasoning)), lp(bottom = 6))
                     val reasoning = segmentedContainer()
                     listOf("MINIMAL" to R.string.live_minimal, "LOW" to R.string.live_low, "MEDIUM" to R.string.live_medium).forEach { (level, label) ->
                         reasoning.addView(segmentBtn(getString(label), prefs.geminiLiveReasoning == level) {
@@ -1693,47 +1698,81 @@ class MainActivity : Activity() {
                             renderProviders()
                         })
                     }
-                    providerConfig.addView(reasoning, lp(bottom = 6))
-                    providerConfig.addView(mutedText(getString(when (prefs.geminiLiveModel) {
+                    geminiCard.addView(reasoning, lp(bottom = 6))
+                    geminiCard.addView(mutedText(getString(when (prefs.geminiLiveModel) {
                         "gemini-live-1" -> R.string.gemini_live_model_1_desc
                         "gemini-4-live" -> R.string.gemini_live_model_4_desc
                         else -> R.string.gemini_live_model_custom_desc
                     })), lp(bottom = 8))
-                    providerConfig.addView(pickerField(Assistants.displayName("gemini_live", prefs.geminiLiveModel)) {
+                    geminiCard.addView(pickerField("\u2066${Assistants.displayName("gemini_live", prefs.geminiLiveModel)}\u2069") {
                         showGeminiModelPicker(GeminiModelKind.LIVE, isBackup = false)
                     }, lp(bottom = 8))
                 } else {
-                    val presetBar = segmentedContainer()
-                    listOf(
+                    val presets = listOf(
                         GeminiPreset.FASTEST to R.string.openrouter_preset_fastest,
                         GeminiPreset.AGENTIC to R.string.gemini_preset_agentic,
                         GeminiPreset.BALANCED to R.string.openrouter_preset_balanced,
                         GeminiPreset.CAREFUL to R.string.openrouter_preset_careful,
-                    ).forEach { (preset, label) ->
-                        presetBar.addView(segmentBtn(getString(label), prefs.geminiFlashModel == preset.modelId) {
-                            prefs.geminiFlashModel = preset.modelId
-                            if (prefs.geminiBackupModel.isBlank()) prefs.geminiBackupModel = preset.backupModelId
-                            AgentService.instance?.applySettings()
-                            refresh()
-                        })
+                    )
+                    // 2x2 balanced grid keeps Arabic/English preset labels crisp on narrow phones.
+                    presets.chunked(2).forEachIndexed { rowIdx, pair ->
+                        val gridRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        pair.forEachIndexed { colIdx, (preset, label) ->
+                            val active = prefs.geminiFlashModel == preset.modelId
+                            val btn = TextView(this).apply {
+                                text = getString(label)
+                                textSize = 13f
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                gravity = Gravity.CENTER
+                                minimumHeight = dp(40f)
+                                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                                setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+                                setTextColor(if (active) Color.WHITE else textPrimary)
+                                background = if (active) diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP, 12f)
+                                    else diveFieldDrawable(d, 12f)
+                                setOnClickListener {
+                                    prefs.geminiFlashModel = preset.modelId
+                                    if (prefs.geminiBackupModel.isBlank()) prefs.geminiBackupModel = preset.backupModelId
+                                    AgentService.instance?.applySettings()
+                                    refresh()
+                                }
+                            }
+                            gridRow.addView(btn, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                                if (colIdx == 0) marginEnd = dp(6f)
+                            })
+                        }
+                        geminiCard.addView(gridRow, lp(bottom = if (rowIdx == 0) 6 else 10))
                     }
-                    providerConfig.addView(presetBar, lp(bottom = 6))
-                    val avgText = GeminiStats.avgStepSeconds?.let { String.format(Locale.US, " · %.1fs avg", it) }.orEmpty()
-                    providerConfig.addView(rowLabel(getString(R.string.label_main_model) + avgText), lp(top = 4, bottom = 6))
-                    providerConfig.addView(pickerField(Assistants.displayName("gemini_flash", prefs.geminiFlashModel)) {
+                    val avgText = GeminiStats.avgStepSeconds?.let { String.format(Locale.US, " · \u2066%.1fs avg\u2069", it) }.orEmpty()
+                    geminiCard.addView(rowLabel(getString(R.string.label_main_model) + avgText), lp(bottom = 5))
+                    geminiCard.addView(pickerField("\u2066${Assistants.displayName("gemini_flash", prefs.geminiFlashModel)}\u2069") {
                         showGeminiModelPicker(GeminiModelKind.PLANNER, isBackup = false)
                     }, lp(bottom = 8))
                     val backupLabel = prefs.geminiBackupModel.takeIf { it.isNotBlank() }
-                        ?.let { Assistants.displayName("gemini_flash", it) } ?: getString(R.string.option_none)
-                    providerConfig.addView(rowLabel(getString(R.string.label_backup_model)), lp(bottom = 6))
-                    providerConfig.addView(pickerField(backupLabel) {
+                        ?.let { "\u2066${Assistants.displayName("gemini_flash", it)}\u2069" } ?: getString(R.string.option_none)
+                    geminiCard.addView(rowLabel(getString(R.string.label_backup_model)), lp(bottom = 5))
+                    geminiCard.addView(pickerField(backupLabel) {
                         showGeminiModelPicker(GeminiModelKind.PLANNER, isBackup = true)
                     }, lp(bottom = 8))
                 }
-                val ttsLabel = Assistants.displayName("gemini_flash", prefs.geminiTtsModel)
-                providerConfig.addView(pickerField(getString(R.string.gemini_tts_model_fmt, ttsLabel)) {
+                val ttsLabel = "\u2066${Assistants.displayName("gemini_flash", prefs.geminiTtsModel)}\u2069"
+                geminiCard.addView(pickerField(getString(R.string.gemini_tts_model_fmt, ttsLabel)) {
                     showGeminiModelPicker(GeminiModelKind.TTS, isBackup = false)
                 }, lp(bottom = 8))
+                geminiCard.addView(divider(), lp(top = 2, bottom = 6))
+                geminiCard.addView(TextView(this).apply {
+                    text = getString(R.string.btn_refresh_list)
+                    textSize = 13f
+                    textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                    minimumHeight = dp(38f)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(accentBlueDeep)
+                    setPadding(dp(2f), dp(4f), dp(2f), dp(4f))
+                    setOnClickListener { refreshGeminiModels(silent = false) }
+                })
+                providerConfig.addView(geminiCard, lp(bottom = 10))
                 val key = cleanInput(getString(if (prefs.geminiKey != null) R.string.hint_key_saved_update else R.string.hint_gemini_key), "", secret = true)
                 providerConfig.addView(keySaveRow(key, getString(R.string.btn_save)) {
                     key.text.toString().trim().takeIf { it.isNotEmpty() }?.let {
@@ -1742,14 +1781,6 @@ class MainActivity : Activity() {
                         refreshGeminiModels(silent = true)
                     }
                 })
-                providerConfig.addView(TextView(this).apply {
-                    text = getString(R.string.btn_refresh_list)
-                    textSize = 13f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(accentBlueDeep)
-                    setPadding(0, dp(6f), 0, dp(6f))
-                    setOnClickListener { refreshGeminiModels(silent = false) }
-                }, lp(top = 4, bottom = 6))
                 if (prefs.provider == "gemini_flash") addThinkingPicker()
             }
             "deepseek" -> {
@@ -2606,22 +2637,28 @@ class MainActivity : Activity() {
 
     private fun pickerField(value: String, onClick: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(13f), dp(11f), dp(13f), dp(11f))
+        minimumHeight = dp(44f)
+        setPadding(dp(13f), dp(10f), dp(11f), dp(10f))
         background = diveFieldDrawable(d, 14f)
         setOnClickListener { onClick() }
         addView(TextView(this@MainActivity).apply {
             textAlignment = View.TEXT_ALIGNMENT_VIEW_START
             text = value; textSize = 14f; setTextColor(textPrimary)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
         })
-        addView(TextView(this@MainActivity).apply { text = "▾"; textSize = 14f; setTextColor(textMuted) })
+        addView(iconView(R.drawable.ic_expand, textMuted), LinearLayout.LayoutParams(dp(18f), dp(18f)))
     }
 
     private fun rowLabel(s: String) = TextView(this).apply {
+        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
         text = s; textSize = 13f; setTextColor(textMuted); setTypeface(typeface, Typeface.BOLD)
     }
 
     private fun mutedText(s: String) = TextView(this).apply {
+        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+        setLineSpacing(0f, 1.15f)
         text = s; textSize = 12f; setTextColor(textHint)
     }
 
@@ -2638,9 +2675,13 @@ class MainActivity : Activity() {
 
     private fun segmentBtn(label: String, active: Boolean, onClick: () -> Unit) = TextView(this).apply {
         text = label; textSize = 13f; gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        minimumHeight = dp(38f)
+        setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
         setTypeface(typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
         setTextColor(if (active) Color.WHITE else textPrimary)
-        setPadding(0, dp(9f), 0, dp(9f))
+        setPadding(dp(5f), dp(8f), dp(5f), dp(8f))
         background = if (active) diveGradientPill(d, DivePalette.SKY_START, DivePalette.SKY_DEEP, 11f) else null
         layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         setOnClickListener { onClick() }
@@ -2649,12 +2690,13 @@ class MainActivity : Activity() {
     private fun accessRow(title: String, enabled: Boolean, onClick: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(2f), dp(11f), dp(2f), dp(11f))
+        minimumHeight = dp(46f)
+        setPadding(dp(2f), dp(10f), dp(2f), dp(10f))
         setOnClickListener { onClick() }
         addView(TextView(this@MainActivity).apply {
             textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                text = title; textSize = 14f; setTextColor(textPrimary)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            text = title; textSize = 14f; setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) }
         })
         addView(TextView(this@MainActivity).apply {
             text = getString(if (enabled) R.string.status_on else R.string.btn_enable)
@@ -2667,10 +2709,12 @@ class MainActivity : Activity() {
     private fun switchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(46f)
         setPadding(dp(2f), dp(6f), dp(2f), dp(6f))
         addView(TextView(this@MainActivity).apply {
+            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
             text = title; textSize = 14f; setTextColor(textPrimary)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10f) }
         })
         addView(Switch(this@MainActivity).apply {
             isChecked = checked

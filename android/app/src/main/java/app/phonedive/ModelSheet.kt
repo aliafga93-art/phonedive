@@ -297,9 +297,9 @@ class ModelSheet(
         background = if (selected) diveCardDrawable(d, 18f, 0x66218DFA, Color.WHITE) else null
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4f) }
         val texts = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(text(name, 15f, DivePalette.INK, bold = selected))
+        texts.addView(text(name, 15f, DivePalette.INK, bold = selected).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         if (note.isNotBlank()) texts.addView(text(note, 12f, DivePalette.DETAIL).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
-        addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(texts, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) })
         if (selected) addView(activity.iconView(R.drawable.ic_check, DivePalette.SKY_DEEP), LinearLayout.LayoutParams(dp(20f), dp(20f)))
         setOnClickListener { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onClick() }
     }
@@ -324,8 +324,8 @@ class ModelSheet(
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dp(48f)
         setPadding(dp(14f), dp(6f), dp(12f), dp(6f))
-        addView(text(title, 14f, DivePalette.INK), LinearLayout.LayoutParams(0, -2, 1f))
-        if (value.isNotEmpty()) addView(text(value, 14f, DivePalette.DETAIL))
+        addView(text(title, 14f, DivePalette.INK).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8f) })
+        if (value.isNotEmpty()) addView(text(value, 14f, DivePalette.DETAIL).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         addView(activity.iconView(R.drawable.ic_expand, DivePalette.DETAIL).apply {
             if (value.isEmpty()) rotation = if (layoutDirection == View.LAYOUT_DIRECTION_RTL || activity.window.decorView.layoutDirection == View.LAYOUT_DIRECTION_RTL) 90f else -90f
         }, LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { marginStart = dp(4f) })
