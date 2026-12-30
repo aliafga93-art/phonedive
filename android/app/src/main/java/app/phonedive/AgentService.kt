@@ -486,15 +486,15 @@ class AgentService : AccessibilityService(), Voice.Listener {
         L.i(TAG, "session ended ($reason)")
     }
 
-    suspend fun awaitIdle(quietMs: Long = 220, maxMs: Long = 1500) {
+    suspend fun awaitIdle(quietMs: Long = 160, maxMs: Long = 1100) {
         val start = SystemClock.uptimeMillis()
-        delay(35)
+        delay(20)
         while (SystemClock.uptimeMillis() - start < maxMs) {
             // Count the quiet time from the action, not from an old event: an old event made this
             // return immediately, before the new screen showed.
             val idleFor = SystemClock.uptimeMillis() - maxOf(lastEventAt, start)
             if (idleFor >= quietMs) return
-            delay((quietMs - idleFor).coerceIn(15L, 25L))
+            delay((quietMs - idleFor).coerceIn(12L, 20L))
         }
     }
 

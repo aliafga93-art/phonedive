@@ -863,8 +863,8 @@ class Agent(private val svc: AgentService) {
                     prefetch?.cancel(); prefetch = null
                     val pkg = out.note.removePrefix("opened ").takeIf { out.ok }
                     val until = SystemClock.uptimeMillis() + 2400
-                    while (pkg != null && svc.rootInActiveWindow?.packageName != pkg && SystemClock.uptimeMillis() < until) delay(50)
-                    svc.awaitIdle(quietMs = 200, maxMs = 1300)
+                    while (pkg != null && svc.rootInActiveWindow?.packageName != pkg && SystemClock.uptimeMillis() < until) delay(35)
+                    svc.awaitIdle(quietMs = 110, maxMs = 800)
                 }
                 while (isActive && turn < MAX_TURNS) {
                     turn++
@@ -1113,7 +1113,7 @@ class Agent(private val svc: AgentService) {
 
         if (end == End.CONTINUE && informed && acted == 0) end = End.DONE
         if (end == End.CONTINUE && acted > 0) {
-            svc.awaitIdle(quietMs = 155, maxMs = 950)
+            svc.awaitIdle(quietMs = if (drewInTurn) 60 else 95, maxMs = if (drewInTurn) 300 else 650)
             val after = svc.screen.tree()
             val diff = Observation.diff(obs, after)
             task.log += "screen -> $diff"

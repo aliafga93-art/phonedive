@@ -208,10 +208,10 @@ class Executor(private val svc: AgentService) {
         val cx = area.exactCenterX(); val cy = area.exactCenterY()
         val dy = area.height() * 0.34f; val dx = area.width() * 0.34f
         val ok = when (cmd.word) {
-            "up" -> swipe(cx, cy - dy, cx, cy + dy, 300)
-            "left" -> swipe(cx - dx, cy, cx + dx, cy, 300)
-            "right" -> swipe(cx + dx, cy, cx - dx, cy, 300)
-            else -> swipe(cx, cy + dy, cx, cy - dy, 300)
+            "up" -> swipe(cx, cy - dy, cx, cy + dy, 210)
+            "left" -> swipe(cx - dx, cy, cx + dx, cy, 210)
+            "right" -> swipe(cx + dx, cy, cx - dx, cy, 210)
+            else -> swipe(cx, cy + dy, cx, cy - dy, 210)
         }
         return Outcome(ok, if (ok) "scrolled ${cmd.word}" else "scroll failed")
     }
@@ -239,7 +239,7 @@ class Executor(private val svc: AgentService) {
         // Focus target field first if needed.
         if (node != null && !node.isFocused) {
             node.performAction(AccessibilityNodeInfo.ACTION_CLICK) || node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            delay(140)
+            delay(75)
             node.refresh()
         }
         val shouldReplace = cmd.verb == "replace"
@@ -290,7 +290,7 @@ class Executor(private val svc: AgentService) {
                     if (!r.isEmpty) svc.overlay.cursorTo(r.exactCenterX(), r.exactCenterY(), press = false)
                 }
                 if (shouldSubmit) {
-                    delay(100)
+                    delay(55)
                     val sub = enter()
                     return Outcome(true, "typed via IME and ${sub.note}")
                 }
@@ -944,7 +944,7 @@ class Executor(private val svc: AgentService) {
     }
 
     private companion object {
-        const val MIN_TAP_GAP_MS = 45L
-        const val MIN_DRAW_GAP_MS = 35L
+        const val MIN_TAP_GAP_MS = 25L
+        const val MIN_DRAW_GAP_MS = 20L
     }
 }

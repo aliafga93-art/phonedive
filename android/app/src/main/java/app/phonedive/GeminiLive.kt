@@ -182,7 +182,7 @@ class GeminiLiveClient(
         if (!setupReady || closed) return
         if (!force && ((!micStreaming && !modelBusy) || toolsRunning != 0)) return
         val now = SystemClock.uptimeMillis()
-        val remaining = 1100L - (now - lastFrameAt)
+        val remaining = 650L - (now - lastFrameAt)
         if (!force && remaining > 0) {
             if (trailingFrame?.isActive != true) {
                 trailingFrame = scope.launch(Dispatchers.Main) {
@@ -208,11 +208,11 @@ class GeminiLiveClient(
         val obs = snapshot ?: withContext(Dispatchers.Default) { svc.screen.tree() }
         if (!force && obs.fingerprint == lastFrameFingerprint) return 0
         lastFrameAt = SystemClock.uptimeMillis()
-        val somObs = if (svc.prefs.setOfMarks && snapshot != null) obs else null
+        val somObs = if (svc.prefs.setOfMarks && snapshot != null && obs.labelled < 8) obs else null
         val b64 = if (svc.projectionStream.isActive) {
-            svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs)
+            svc.screen.captureClean(maxDim = 768, quality = 72, somFor = somObs)
         } else {
-            withContext(Dispatchers.Main) { svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs) }
+            withContext(Dispatchers.Main) { svc.screen.captureClean(maxDim = 768, quality = 72, somFor = somObs) }
         }
         if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
             lastFrameFingerprint = obs.fingerprint
@@ -383,8 +383,9 @@ class GeminiLiveClient(
         val silenceMs = svc.prefs.pauseMs.coerceIn(300, 1800)
         val vad = JSONObject()
             .put("disabled", false)
-            .put("endOfSpeechSensitivity", if (silenceMs <= 700) "END_SENSITIVITY_HIGH" else "END_SENSITIVITY_LOW")
-            .put("prefixPaddingMs", 200)
+            .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+            .put("endOfSpeechSensitivity", if (silenceMs <= 900) "END_SENSITIVITY_HIGH" else "END_SENSITIVITY_LOW")
+            .put("prefixPaddingMs", 120)
             .put("silenceDurationMs", silenceMs)
 
         val handle = resumptionHandle?.takeIf { SystemClock.uptimeMillis() - handleAt < HANDLE_MAX_AGE_MS }
@@ -805,13 +806,17 @@ class GeminiLiveClient(
         }
         if (interrupted()) return "Interrupted. Check the current screen before continuing."
         val tAct = SystemClock.uptimeMillis()
-        svc.awaitIdle(quietMs = 200, maxMs = 1100)
+        val slowNav = parsed.any { it.verb in setOf("open", "back", "home", "recents", "swipe", "scroll", "long", "drag") }
+        svc.awaitIdle(quietMs = if (slowNav) 120 else 85, maxMs = if (slowNav) 750 else 450)
         val tSettle = SystemClock.uptimeMillis()
         var after = svc.screen.tree(forceFresh = true)
-        // 1-shot safe missed-tap verification & recovery (Action #14).
+        // 1-shot safe missed-tap verification only when Android emitted zero content change (avoids slow double-taps on animated/canvas UI).
         if (parsed.size == 1 && parsed[0].verb == "tap" &&
-            after.pkg == initialObs.pkg && after.fingerprint == initialObs.fingerprint &&
+            after.pkg == initialObs.pkg &&
+            after.contentSerial == initialObs.contentSerial &&
+            after.fingerprint == initialObs.fingerprint &&
             after.windowSerial == initialObs.windowSerial &&
+            after.elements.size >= 4 &&
             Safety.risk(parsed[0], initialObs, svc) == null
         ) {
             val orig = parsed[0].ref?.let { initialObs.element(it) } ?: parsed[0].text?.let { initialObs.findByLabel(it) }
@@ -821,7 +826,7 @@ class GeminiLiveClient(
                 val retryOut = svc.executor.run(retryCmd, after)
                 if (retryOut.ok) {
                     log += "auto-retry ${retryCmd.raw} -> ${retryOut.note}"
-                    svc.awaitIdle(quietMs = 180, maxMs = 900)
+                    svc.awaitIdle(quietMs = 85, maxMs = 420)
                     after = svc.screen.tree(forceFresh = true)
                 }
             } else {

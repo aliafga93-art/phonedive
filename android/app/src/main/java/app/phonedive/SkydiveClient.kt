@@ -5,6 +5,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -503,7 +504,7 @@ class SkydiveClient(
         // Move away from PhoneDive to Home on fresh connect if PhoneDive is currently in front.
         if (earlier == null && svc.rootInActiveWindow?.packageName?.toString() == svc.packageName) {
             svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-            delay(350)
+            delay(150)
         }
         val stable = StableForeground()
         val verified = withTimeoutOrNull(4000L) {
@@ -673,7 +674,7 @@ class SkydiveClient(
                 }
                 val nowMs = SystemClock.uptimeMillis()
                 val elapsedMs = nowMs - lastCaptureMs
-                val minGapMs = 340L // Android AccessibilityService takeScreenshot pacing
+                val minGapMs = if (Build.VERSION.SDK_INT >= 34) 110L else 340L // API 34+ takeScreenshotOfWindow has no 340ms throttle
                 if (!wantedFrame && elapsedMs < 950L) {
                     withTimeoutOrNull((950L - elapsedMs).coerceAtLeast(40L)) {
                         frameSignal.receive()
@@ -1009,7 +1010,7 @@ class SkydiveClient(
                         if (svc.prefs.ttsMode != "off") {
                             ttsJob?.cancel()
                             ttsJob = scope.launch {
-                                delay(380)
+                                delay(120)
                                 if (active && !closed) svc.voice.say(combined)
                             }
                         }
@@ -1043,10 +1044,10 @@ class SkydiveClient(
                                 is SkydiveCommand.Action -> {
                                     val g = cmd.action.phoneGesture
                                     if (g != null && g.valid) {
-                                        // 200 ms focus grace between a tap and immediate text entry so web/app inputs don't drop the first char.
+                                        // 100 ms focus grace between a tap and immediate text entry.
                                         if (g is SkydiveGesture.Text && lastTapAtMs > 0L) {
                                             val sinceTap = SystemClock.uptimeMillis() - lastTapAtMs
-                                            if (sinceTap in 0L until 200L) delay(200L - sinceTap)
+                                            if (sinceTap in 0L until 100L) delay(100L - sinceTap)
                                         }
                                         if (closed || !active || entryView != scene.view || arrival < fenceAtSec) return
                                         val isDrag = g.isDrag

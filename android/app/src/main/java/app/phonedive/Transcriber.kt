@@ -674,13 +674,13 @@ class GeminiTranscriber(private val context: Context, private val prefs: Prefs, 
         private const val SPEECH = 1
         private const val AWAIT = 2
         private const val FRAME_MS = 32
-        private const val FRAMES_PER_MESSAGE = 2   // 64 ms of audio in one message (faster streaming response)
+        private const val FRAMES_PER_MESSAGE = 1   // 32 ms frames sent immediately (zero batching latency)
         private const val PRE_ROLL_FRAMES = 16     // 512 ms before the detected start of speech
-        private const val START_PROB = 0.5f
+        private const val START_PROB = 0.45f
         private const val END_PROB = 0.35f
         private const val START_FRAMES = 2         // 64 ms of speech starts an utterance
         private const val SETUP_TIMEOUT_MS = 4000L
-        private const val FINAL_GRACE_MS = 220L
+        private const val FINAL_GRACE_MS = 140L
         private const val FINAL_TIMEOUT_MS = 4000L
         private const val MAX_TURN_MS = 60_000L
         private const val KEEP_CLIPS = 10

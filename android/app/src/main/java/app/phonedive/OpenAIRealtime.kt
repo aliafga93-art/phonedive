@@ -199,7 +199,7 @@ class OpenAIRealtimeClient(
         if (!sessionReady || closed) return
         if (!force && ((!micStreaming && !modelBusy) || toolsRunning != 0)) return
         val now = SystemClock.uptimeMillis()
-        val remaining = 1500L - (now - lastFrameAt)
+        val remaining = 750L - (now - lastFrameAt)
         if (!force && remaining > 0) {
             if (trailingFrame?.isActive != true) {
                 trailingFrame = scope.launch(Dispatchers.Main) {
@@ -220,11 +220,11 @@ class OpenAIRealtimeClient(
         val obs = snapshot ?: withContext(Dispatchers.Default) { svc.screen.tree() }
         if (!force && obs.fingerprint == lastFrameFingerprint) return 0
         lastFrameAt = SystemClock.uptimeMillis()
-        val somObs = if (svc.prefs.setOfMarks && snapshot != null) obs else null
+        val somObs = if (svc.prefs.setOfMarks && snapshot != null && obs.labelled < 8) obs else null
         val b64 = if (svc.projectionStream.isActive) {
-            svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs)
+            svc.screen.captureClean(maxDim = 768, quality = 72, somFor = somObs)
         } else {
-            withContext(Dispatchers.Main) { svc.screen.captureClean(maxDim = 768, quality = 75, somFor = somObs) }
+            withContext(Dispatchers.Main) { svc.screen.captureClean(maxDim = 768, quality = 72, somFor = somObs) }
         }
         if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
             lastFrameFingerprint = obs.fingerprint
@@ -388,7 +388,7 @@ class OpenAIRealtimeClient(
         VoiceLanguages.iso639Code(svc.prefs.languageMode)?.let { transcription.put("language", it) }
 
         val noiseType = if (AudioRouting.isHeadsetConnected(svc)) "near_field" else "far_field"
-        val silenceMs = svc.prefs.pauseMs.coerceIn(350, 1200)
+        val silenceMs = svc.prefs.pauseMs.coerceIn(300, 1000)
         val pcmFormat = JSONObject().put("type", "audio/pcm").put("rate", 24000)
         val audio = JSONObject()
             .put("input", JSONObject()
@@ -397,8 +397,8 @@ class OpenAIRealtimeClient(
                 .put("transcription", transcription)
                 .put("turn_detection", JSONObject()
                     .put("type", "server_vad")
-                    .put("threshold", 0.50)
-                    .put("prefix_padding_ms", 240)
+                    .put("threshold", 0.45)
+                    .put("prefix_padding_ms", 180)
                     .put("silence_duration_ms", silenceMs)
                     .put("create_response", true)
                     .put("interrupt_response", true)))
@@ -752,12 +752,16 @@ class OpenAIRealtimeClient(
         }
         if (interrupted()) return "Interrupted. Check the current screen before continuing."
         val tAct = SystemClock.uptimeMillis()
-        svc.awaitIdle(quietMs = 200, maxMs = 1100)
+        val slowNav = parsed.any { it.verb in setOf("open", "back", "home", "recents", "swipe", "scroll", "long", "drag") }
+        svc.awaitIdle(quietMs = if (slowNav) 120 else 85, maxMs = if (slowNav) 750 else 450)
         val tSettle = SystemClock.uptimeMillis()
         var after = svc.screen.tree(forceFresh = true)
         if (parsed.size == 1 && parsed[0].verb == "tap" &&
-            after.pkg == initialObs.pkg && after.fingerprint == initialObs.fingerprint &&
+            after.pkg == initialObs.pkg &&
+            after.contentSerial == initialObs.contentSerial &&
+            after.fingerprint == initialObs.fingerprint &&
             after.windowSerial == initialObs.windowSerial &&
+            after.elements.size >= 4 &&
             Safety.risk(parsed[0], initialObs, svc) == null
         ) {
             val orig = parsed[0].ref?.let { initialObs.element(it) } ?: parsed[0].text?.let { initialObs.findByLabel(it) }
@@ -767,7 +771,7 @@ class OpenAIRealtimeClient(
                 val retryOut = svc.executor.run(retryCmd, after)
                 if (retryOut.ok) {
                     log += "auto-retry ${retryCmd.raw} -> ${retryOut.note}"
-                    svc.awaitIdle(quietMs = 180, maxMs = 900)
+                    svc.awaitIdle(quietMs = 85, maxMs = 420)
                     after = svc.screen.tree(forceFresh = true)
                 }
             } else {
